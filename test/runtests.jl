@@ -3,6 +3,7 @@ using Test
 using Random
 using ForwardDiff
 using Statistics: mean
+using Random: MersenneTwister
 using Aqua
 using JET
 
@@ -95,7 +96,7 @@ end
 
 @testset "negative log-likelihood" begin
     Random.seed!(11)
-    data = cocoSim("GP", 2, [0.25, 0.1, 0.1, 0.15, 1.5], 120)
+    data = cocoSim("GP", 2, [1.5, 0.25, 0.1, 0.1, 0.15], 120)
 
     # constant-rate fast path (unique transitions) equals the per-observation path
     lambdas = fill(1.5, length(data))
@@ -129,7 +130,7 @@ end
     # differences at the boundary (the ForwardDiff gradient at alpha = 1e-12
     # loses digits to the cancellation in (beta1 + beta3) / d).
     Random.seed!(20261108)
-    data = cocoSim("GP", 2, [0.05, 0.3, 0.05, 0.2, 1.5], 150)
+    data = cocoSim("GP", 2, [1.5, 0.05, 0.3, 0.05, 0.2], 150)
     lambdas = [1.5 * exp(0.3 * sin(2pi * t / 25)) for t in 1:length(data)]
     function fd_grad(f, par, idx; h = 1e-6)
         map(eachindex(par)) do i
@@ -175,7 +176,7 @@ end
     # value just inside the boundary. At alpha = 1, P(x | y) = 0 for x < y, so
     # the likelihood is compared on a nondecreasing series there.
     Random.seed!(20261111)
-    data = cocoSim("GP", 1, [0.3, 0.2, 1.5], 150)
+    data = cocoSim("GP", 1, [1.5, 0.3, 0.2], 150)
     data_up = cumsum([rand() < 0.15 ? 1 : 0 for _ in 1:150])
     lambdas = [1.5 * exp(0.3 * sin(2pi * t / 25)) for t in 1:150]
     # second-order one-sided differences in direction dir[i] = +1 / -1,
@@ -233,40 +234,43 @@ end
 
 @testset "cocoReg" begin
     Random.seed!(7)
-    data = cocoSim("GP", 1, [0.4, 0.2, 2.0], 300)
-    fit = cocoReg("GP", 1, data)
+    data = cocoSim("GP", 1, [2.0, 0.4, 0.2], 300; legacy = true)
+    fit = cocoReg("GP", 1, data; legacy = true)
+    @test fit["legacy"] && fit["par_names"] == ["lambda", "alpha", "eta"]
     @test length(fit["parameter"]) == 3
     @test all(isfinite, fit["se"])
-    @test isapprox(fit["parameter"][1], 0.4; atol = 0.15)
-    @test isapprox(fit["parameter"][3], 2.0; atol = 0.5)
+    @test isapprox(fit["parameter"][2], 0.4; atol = 0.15)
+    @test isapprox(fit["parameter"][1], 2.0; atol = 0.5)
     @test fit["log_likelihood"] ≈
-          -Coconots.compute_negative_log_likelihood_GP1(fit["parameter"][3],
-        fit["parameter"][1], fit["parameter"][2], Int.(data))
+          -Coconots.compute_negative_log_likelihood_GP1(fit["parameter"][1],
+        fit["parameter"][2], fit["parameter"][3], Int.(data))
 
     # assessment tools run on the fit and return the contract keys
-    scores = compute_scores(fit, 30)
+    scores = compute_scores(fit; max_x = 30)
     @test all(haskey.(Ref(scores),
         ["logarithmic_score", "quadratic_score", "ranked_probability_score"]))
-    pit = cocoPit(fit, 10)
+    pit = cocoPit(fit; n_bins = 10)
     @test length(pit["Pit_values"]) == 10
     @test isapprox(sum(pit["Pit_values"]), 1.0; atol = 1e-6)
-    boot = cocoBoot(fit, [1:1:5;], 20)
-    @test size(boot["pacfs"]) == (20, 5)
-    pred = cocoPredictOneStep(fit, 0:20)
+    boot = cocoBoot(fit; lags = 1:5, n_bootstrap = 20)
+    @test size(boot["acfs"]) == (20, 5)
+    pred = cocoPredictOneStep(fit; max = 20)
     @test isapprox(sum(pred["probabilities"]), 1.0; atol = 1e-3)
-    predk = cocoPredictKsteps(fit, 2, 50)
+    predk = cocoPredictKsteps(fit, 2; number_simulations = 50)
     @test predk["length"] == 2
 
     # default transformation-based fit respects the constraints and agrees
     # with the box-constrained solver
-    @test all(0 .<= fit["parameter"][1:2] .<= 1)
-    @test fit["parameter"][3] >= 0
-    fit_box = cocoReg("GP", 1, data; box_constrained = true)
+    @test all(0 .<= fit["parameter"][2:3] .<= 1)
+    @test fit["parameter"][1] >= 0
+    fit_box = cocoReg("GP", 1, data; legacy = true, box_constrained = true)
     @test isapprox(fit_box["parameter"], fit["parameter"]; atol = 1e-3)
     @test isapprox(fit_box["log_likelihood"], fit["log_likelihood"]; atol = 1e-4)
 
     @test_throws ArgumentError cocoReg("NegBin", 1, data)
-    @test_throws ArgumentError cocoReg("GP", 3, data)
+    @test_throws ArgumentError cocoReg("NegBin", 1, data; legacy = true)
+    @test_throws ArgumentError cocoReg("GP", 5, data)
+    @test_throws ArgumentError cocoReg("GP", 3, data; legacy = true)
 end
 
 @testset "bound transformations" begin
@@ -308,20 +312,21 @@ end
         7, 5, 6, 10, 6, 9, 6, 4, 6, 8, 9, 6, 8, 2, 6, 8, 8, 10, 13, 8, 8, 3, 10, 10, 9,
         14, 12, 13, 9, 10, 10, 14, 8, 9, 13, 13, 8, 6, 7, 8, 7, 9, 9, 5, 6, 8, 7, 9, 5,
         10, 5, 6, 2, 4, 7, 9]
-    fit = cocoReg("GP", 2, data)
+    fit = cocoReg("GP", 2, data; legacy = true)
     @test fit["log_likelihood"] >= -468.524202241155 - 1e-6
-    @test isapprox(fit["parameter"][2], 0.0399690904; atol = 1e-4)
+    @test isapprox(fit["parameter"][3], 0.0399690904; atol = 1e-4)
     f_alpha = Coconots._make_objective("GP", 2, data, nothing, "log", nothing, false)
     lo2, hi2 = Coconots.get_bounds(2, "GP", nothing, -Inf)
-    @test isempty(Coconots._bound_kkt_violations(f_alpha, fit["parameter"], lo2, hi2))
+    @test isempty(Coconots._bound_kkt_violations(f_alpha, Coconots._public_to_legacy(fit["parameter"], false), lo2, hi2))
 end
 
 @testset "cocoReg with covariates" begin
     Random.seed!(21)
     n = 250
     covariates = hcat(ones(n), sin.((1:n) ./ 12))
-    data = cocoSim("Poisson", 1, [0.3, 0.7, 0.4], n, covariates, "log", 0)
-    fit = cocoReg("Poisson", 1, data, covariates)
+    data = cocoSim("Poisson", 1, [0.3, 0.7, 0.4], n; covariates = covariates, link = "log", n_burn_in = 0,
+        legacy = true)
+    fit = cocoReg("Poisson", 1, data; covariates = covariates, legacy = true)
     @test length(fit["parameter"]) == 3
     @test isapprox(fit["parameter"][2], 0.7; atol = 0.4)
     @test all(isfinite, fit["se"])
@@ -364,9 +369,10 @@ end
 @testset "input validation (counts, short series, covariate rank)" begin
     # counts above 170 are rejected on both backends
     big_data = vcat(fill(3, 20), 171, fill(4, 20))
+    @test_throws ArgumentError cocoReg("Poisson", 1, big_data; legacy = true)
     @test_throws ArgumentError cocoReg("Poisson", 1, big_data)
     err = try
-        cocoReg("GP", 2, big_data)
+        cocoReg("GP", 2, big_data; legacy = true)
         nothing
     catch e
         e
@@ -376,14 +382,15 @@ end
     @test occursin("observed count = 171", err.msg)
 
     # too short series
-    @test_throws ArgumentError cocoReg("Poisson", 1, [1, 2])
-    @test_throws ArgumentError cocoReg("GP", 2, [1, 2, 3])
+    @test_throws ArgumentError cocoReg("Poisson", 1, [1, 2]; legacy = true)
+    @test_throws ArgumentError cocoReg("GP", 2, [1, 2, 3]; legacy = true)
+    @test_throws Exception cocoReg("Poisson", 1, [1])
 
     # rank-deficient covariates
     n = 60
     x1 = sin.((1:n) ./ 6)
     err = try
-        cocoReg("Poisson", 1, fill(2, n), hcat(ones(n), x1, 2 .* x1))
+        cocoReg("Poisson", 1, fill(2, n); covariates = hcat(ones(n), x1, 2 .* x1), legacy = true)
         nothing
     catch e
         e
@@ -395,21 +402,23 @@ end
 
     # assessment tools on a fitted model
     Random.seed!(31)
-    data = cocoSim("Poisson", 1, [0.3, 1.0], 80)
-    fit = cocoReg("Poisson", 1, data)
-    @test_throws ArgumentError compute_scores(fit, 171)
-    @test_throws ArgumentError cocoPredictOneStep(fit, 0:171)
-    @test_throws ArgumentError cocoBoot(fit, [1:1:80;], 5)
-    bad = copy(fit)
-    bad["data"] = vcat(data[1:(end - 1)], 200)
-    @test_throws ArgumentError compute_scores(bad, 50)
-    @test_throws ArgumentError cocoPit(bad, 10)
-    @test_throws ArgumentError cocoBoot(bad, [1:1:5;], 5)
-    @test_throws ArgumentError cocoPredictOneStep(bad, 0:10)
-    short = copy(fit)
-    short["data"] = data[1:1]
-    @test_throws ArgumentError compute_scores(short, 50)
-    @test_throws ArgumentError cocoPit(short, 10)
+    data = cocoSim("Poisson", 1, [1.0, 0.3], 80; legacy = true)
+    for legacy in (true, false)
+        fit = cocoReg("Poisson", 1, data; legacy = legacy)
+        @test_throws ArgumentError compute_scores(fit; max_x = 171)
+        @test_throws ArgumentError cocoPredictOneStep(fit; max = 171)
+        @test_throws ArgumentError cocoBoot(fit; lags = 1:80, n_bootstrap = 5)
+        bad = copy(fit)
+        bad["data"] = vcat(data[1:(end - 1)], 200)
+        @test_throws ArgumentError compute_scores(bad; max_x = 50)
+        @test_throws ArgumentError cocoPit(bad; n_bins = 10)
+        @test_throws ArgumentError cocoBoot(bad; lags = 1:5, n_bootstrap = 5)
+        @test_throws ArgumentError cocoPredictOneStep(bad; max = 10)
+        short = copy(fit)
+        short["data"] = data[1:1]
+        @test_throws ArgumentError compute_scores(short; max_x = 50)
+        @test_throws ArgumentError cocoPit(short; n_bins = 10)
+    end
 end
 
 @testset "default starting values equal the coconots (R) default start" begin
@@ -466,9 +475,9 @@ end
 
 @testset "cocoPit uses t = order + 1, ..., n" begin
     Random.seed!(3)
-    data = cocoSim("GP", 1, [0.4, 0.2, 2.0], 60)
-    fit = cocoReg("GP", 1, data)
-    alpha, eta, lambda = fit["parameter"]
+    data = cocoSim("GP", 1, [2.0, 0.4, 0.2], 60; legacy = true)
+    fit = cocoReg("GP", 1, data; legacy = true)
+    lambda, alpha, eta = fit["parameter"]
     x = Int.(data)
     n = length(x)
     Px = [Coconots.compute_distribution_convolution_x_r_y(x[t], x[t - 1], lambda,
@@ -477,12 +486,13 @@ end
                 lambda, alpha, eta) for t in 2:n]
     F = [mean(clamp.((ui .- Pxm1) ./ (Px .- Pxm1), 0, 1))
          for ui in range(0, 1, length = 11)]
-    pit = cocoPit(fit, 10)
+    pit = cocoPit(fit; n_bins = 10)
     @test isapprox(pit["Pit_values"], diff(F); atol = 1e-8)
     @test isapprox(sum(pit["Pit_values"]), 1.0; atol = 1e-10)
 end
 
 include("simulation.jl")
+include("api.jl")
 include("generic_core.jl")
 include("generic_perf.jl")
 include("generic_fit.jl")

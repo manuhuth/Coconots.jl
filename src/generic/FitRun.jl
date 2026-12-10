@@ -567,7 +567,7 @@ function ho_fit_impl(type::AbstractString, order::Integer, data::AbstractVector{
                 maxit = 200, gate = nt.value - 1e-6 * abs(nt.value))
             nt1 !== nothing && ho_better(nt1, nt) && (nt = nt1)
         end
-        if gp && p == 2 && nt.par[ia[nU]] <= 1e-8
+        if p == 2 && nt.par[ia[nU]] <= 1e-8
             nt1 = ho_run_start(ctx, ho_start_or_nothing(y, p, gp, X, sp.link, b_beta; top = true))
             nt1 !== nothing && ho_better(nt1, nt) && (nt = nt1)
         end

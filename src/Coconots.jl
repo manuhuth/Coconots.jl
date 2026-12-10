@@ -33,6 +33,7 @@ include("generic/Fit.jl")
 include("generic/FitRun.jl")
 include("generic/Sim.jl")
 include("generic/Assess.jl")
+include("API.jl")
 include("PreCompilation.jl")
 
 end

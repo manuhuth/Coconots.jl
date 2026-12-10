@@ -569,7 +569,7 @@ function _simulate_paths!(X::AbstractMatrix{Int}, s::_TransitionSampler,
 end
 
 """
-    cocoSim(type, order, parameter, n, covariates=nothing, link="log", n_burn_in=200,
+    _cocoSim_legacy(type, order, parameter, n, covariates=nothing, link="log", n_burn_in=200,
             x=zeros(Int(n + n_burn_in)))
 
 Simulates a count time series of length `n` from a (Generalized) Poisson
@@ -581,7 +581,7 @@ layout: `alpha[, eta], lambda` for order 1 and
 `alpha1, alpha2, alpha3[, eta], lambda` for order 2; with covariates the
 trailing `lambda` is replaced by the regression coefficients.
 """
-function cocoSim(type, order, parameter, n, covariates = nothing, link = "log",
+function _cocoSim_legacy(type, order, parameter, n, covariates = nothing, link = "log",
         n_burn_in = 200, x = zeros(Int(n + n_burn_in)))
     n = Int(n)
     n_burn_in = Int(n_burn_in)
