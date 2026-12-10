@@ -5,8 +5,10 @@ authors = ["Manuel Huth", "Robert C. Jung", "Andy Tremayne"]
 
 [deps]
 DataFrames = "a93c6f00-e57d-5684-b7b6-d8193f3e46c0"
+DiffResults = "163ba53b-c6d8-5494-b064-1a9d43ac40c5"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 FreqTables = "da1fdf0e-e0ff-5433-a45f-9bb5ff651cb1"
+LBFGSB = "5be7bae1-8223-5378-bac3-9e7378a2f6e6"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Optim = "429524aa-4258-5aef-a3af-852621145aeb"
 Optimization = "7f7a1694-90dd-40f0-9382-eb1efda571ba"
@@ -19,8 +21,10 @@ StatsBase = "2913bbd2-ae8a-5f71-8c99-4fb6c76f3a91"
 
 [compat]
 DataFrames = "1.7.0"
+DiffResults = "1.1.0"
 ForwardDiff = "0.10, 1"
 FreqTables = "0.4.6"
+LBFGSB = "0.4.1"
 LinearAlgebra = "1.10, 1.11, 1.12"
 Optim = "1.11.0"
 Optimization = "5"
