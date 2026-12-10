@@ -329,7 +329,9 @@ function generic_boot_acf(type::AbstractString, order::Integer, par::AbstractVec
     end
     ac = ho_acf_rows(y, nlags)
     a = (1 - confidence) / 2
-    lower = [quantile(@view(ac[k, :]), a) for k in 1:nlags]
-    upper = [quantile(@view(ac[k, :]), 1 - a) for k in 1:nlags]
+    # matrixStats::rowQuantiles(na.rm = FALSE): a lag with a NaN replicate (constant series) gets NaN bounds
+    nanq(v, q) = any(isnan, v) ? NaN : quantile(v, q)
+    lower = [nanq(@view(ac[k, :]), a) for k in 1:nlags]
+    upper = [nanq(@view(ac[k, :]), 1 - a) for k in 1:nlags]
     return (acfs = permutedims(ac), lower = lower, upper = upper)
 end

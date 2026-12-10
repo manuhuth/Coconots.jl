@@ -150,4 +150,11 @@ end
         zc = (vec(mean(bc.acfs; dims = 1)) .- fc.mean[3:5]) ./ sqrt.(vec(var(bc.acfs; dims = 1)) ./ 1000 .+ fc.se[3:5] .^ 2)
         @test maximum(abs, zc) < 4.5
     end
+
+    @testset "bootstrap with constant replicate series" begin
+        # lambda so small that every replicate is constant (all zeros): NaN ACFs give NaN bounds, no error
+        d = [0, 1, 0, 2, 0, 1, 0, 0, 1, 0]
+        b = Coconots.generic_boot_acf("Poisson", 1, [1e-12, 0.3], d, 2, 20; rng = Xoshiro(1), cores = 1)
+        @test all(isnan, b.acfs) && all(isnan, b.lower) && all(isnan, b.upper)
+    end
 end
