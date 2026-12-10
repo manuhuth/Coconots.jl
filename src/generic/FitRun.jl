@@ -669,14 +669,14 @@ function ho_finish(ctx::HOFitCtx, nt::HORun, names::Vector{String}, type::String
         "link(x_t' beta) that is not positive at some t; the model is not estimable with these covariates and " *
         "link function."))
 
-    hes = fit_nat.hessian
+    hes = fit_nat.hessian::Matrix{Float64}
     AWf = con.A[act, :]
     if fit_xi === nothing
         vc = ho_face_vcov(hes, AWf)
     else
         # covariance in the coordinates xi (regular at the unit root), mapped to the natural parameters by the delta
         # method
-        vc = ho_face_vcov(fit_xi.hessian, AWf)
+        vc = ho_face_vcov(fit_xi.hessian::Matrix{Float64}, AWf)
         Jn = Matrix{Float64}(I, length(pars), length(pars))
         d1 = 1 - sum(xi[ia])
         for i in ib, j in ia
@@ -716,6 +716,6 @@ function ho_finish(ctx::HOFitCtx, nt::HORun, names::Vector{String}, type::String
         push!(warns, "Constraints on the component rates are active at the estimate. Standard errors are those of " *
                      "the model restricted to the active boundary face and are conditional on it.")
     end
-    return HOFit(pars, names, se, copy(fit_nat.gradient), Matrix{Float64}(hes), inv_hes, -fit_nat.value, nt.status,
+    return HOFit(pars, names, se, copy(fit_nat.gradient::Vector{Float64}), Matrix{Float64}(hes), inv_hes, -fit_nat.value, nt.status,
         act, AWf, vc.pinned, (A = con.A, b = con.b), nt.xi, warns, type, p, String(link), time() - t_start)
 end
