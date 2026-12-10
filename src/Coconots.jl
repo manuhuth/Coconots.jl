@@ -6,7 +6,7 @@ using Statistics: cor, mean, quantile!, var
 using StatsBase: autocor
 using DataFrames: DataFrame
 using FreqTables
-using SpecialFunctions: logfactorial
+using SpecialFunctions: SpecialFunctions, logfactorial
 using ForwardDiff
 using Optimization
 using OptimizationOptimJL
@@ -26,6 +26,7 @@ include("CocoBoot.jl")
 include("Scores.jl")
 include("generic/Rates.jl")
 include("generic/Recursion.jl")
+include("generic/Assess.jl")
 include("PreCompilation.jl")
 
 end
