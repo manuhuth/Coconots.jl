@@ -31,6 +31,7 @@ include("generic/Adjoint.jl")
 include("generic/Newton.jl")
 include("generic/Fit.jl")
 include("generic/FitRun.jl")
+include("generic/Sim.jl")
 include("PreCompilation.jl")
 
 end
