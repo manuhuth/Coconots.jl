@@ -26,6 +26,8 @@ include("CocoBoot.jl")
 include("Scores.jl")
 include("generic/Rates.jl")
 include("generic/Recursion.jl")
+include("generic/Layout.jl")
+include("generic/Adjoint.jl")
 include("PreCompilation.jl")
 
 end
