@@ -485,3 +485,4 @@ end
 include("simulation.jl")
 include("generic_core.jl")
 include("generic_perf.jl")
+include("generic_fit.jl")

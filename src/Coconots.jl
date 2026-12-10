@@ -28,6 +28,9 @@ include("generic/Rates.jl")
 include("generic/Recursion.jl")
 include("generic/Layout.jl")
 include("generic/Adjoint.jl")
+include("generic/Newton.jl")
+include("generic/Fit.jl")
+include("generic/FitRun.jl")
 include("PreCompilation.jl")
 
 end
