@@ -53,6 +53,20 @@ same_face(A1, A2) = size(A1, 1) == 0 || size(A2, 1) == 0 ? size(A1, 1) == size(A
                         Coconots.ho_fit_eval(sp1, qq .- h .* (1:5 .== j), kind, 1).gradient) ./ (2h) for j in 1:5]...)
             @test fit_track!("hessian vs finite differences", maximum(abs.(fd .- r2.hessian)) / maximum(abs.(fd))) < 1e-5
         end
+        # adjoint against forward-mode AD of the likelihood, with and without covariates, all coordinate systems
+        Random.seed!(11)
+        yc = [rand(0:5) for _ in 1:70]
+        Xc = hcat(ones(70), sin.((1:70) ./ 7))
+        spc = Coconots.HOFitSpec(Coconots.HOProblem(yc, 2), 2, true, Xc, "log", yc, 3, 2, 1)
+        qc = [0.2, 0.1, 0.15, 0.2, 0.3, -0.1]
+        for (s, qs) in ((sp1, q), (spc, qc)), kind in (:nat, :box, :mean)
+            qq = kind === :box ? Coconots.ho_nat_to_box(qs, 2, true, s.X !== nothing) : qs
+            a = Coconots.ho_fit_eval(s, qq, kind, 2)
+            b = Coconots.ho_fit_eval_fd(s, qq, kind, 2)
+            @test a.value ≈ b.value rtol = 1e-12
+            @test a.gradient ≈ b.gradient rtol = 1e-9
+            @test a.hessian ≈ b.hessian rtol = 1e-7
+        end
         # not positive lambda_t: infinite value, zero gradient
         Xn = hcat(ones(60), range(-1, 1; length = 60))
         yn = FIX_FITS[1].data[1:60]
@@ -162,7 +176,7 @@ same_face(A1, A2) = size(A1, 1) == 0 || size(A2, 1) == 0 ? size(A1, 1) == size(A
         @test_throws ArgumentError Coconots.ho_fit("Poisson", 1, y; xreg = ones(length(y), 1), link = "probit")
         @test_throws ArgumentError Coconots.ho_fit("Poisson", 1, y; start = [1.0])
         # the memory limit is an early error (before any evaluation)
-        big = vcat(fill(40, 3), fill(0, 10), fill(40, 3), fill(1, 20))
+        big = vcat(fill(150, 10), fill(1, 10))   # about 11 GB of tables, above the limit of 8 GB of a fit
         t = @elapsed err = try
             Coconots.ho_fit("Poisson", 4, big)
             nothing

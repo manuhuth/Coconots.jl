@@ -186,10 +186,38 @@ function ho_pmf(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, hist
         pre = exp(-th[3]) / M[y + 1]
         return [pre * sum(A[y - r + 1] * B[r + 1] * D[x - r + 1] for r in 0:min(x, y)) for x in 0:xmax]
     end
-    P0 = ho_table(ho_margin(th, p), w, Ke, Tuple(hist .+ 1))
-    P1 = ho_table(th, w, Ke, (Tuple(hist .+ 1)..., xmax + 1))
-    pre = exp(-th[top + 1]) / P0[end]
-    return [pre * P1[(hist .+ 1)..., x + 1] for x in 0:xmax]
+    run, den = ho_cond_run(p, th, w, Ke, hist, xmax)
+    pre = exp(-th[top + 1]) / den
+    return pre .* run
+end
+
+"""
+    ho_cond_run(p, th, w, K, hist, rmax; gate = nothing, nthreads = 1)
+
+Row `P~(hist, r)`, r = 0..rmax, and the value `P~_p(hist)` of the tables of the single window (hist, rmax) on its
+dependency closure (Layout.jl; ho_cond of higher_order.cpp), so the sizes checked against the memory limit are
+those of the C++ code. `gate` (HOMemGate): the bytes of the tables are charged to it while they are held.
+"""
+function ho_cond_run(p::Int, th::AbstractVector{S}, w::AbstractVector{S}, K::Int, hist::AbstractVector{<:Integer},
+        rmax::Int; gate = nothing, nthreads::Int = 1) where {S <: Real}
+    h = Int.(hist)
+    L1 = ho_layout(p + 1, reshape(vcat(h, rmax), 1, :), K, p; single = true)
+    L0 = ho_layout(p, reshape(h, 1, :), K, p; single = true, extra = ho_layout_bytes(L1) + 8.0 * L1.ncells)
+    need = sizeof(S) * (L1.ncells + L0.ncells) + ho_layout_bytes(L1) + ho_layout_bytes(L0)
+    if gate !== nothing
+        ho_check_limit(need + (HO_MEM_CAP - gate.hard), p)
+        ho_gate_acquire!(gate, need)
+    end
+    try
+        P1 = Vector{S}(undef, L1.ncells)
+        P0 = Vector{S}(undef, L0.ncells)
+        ho_fill!(L1, th, w, K, P1, nthreads)
+        ho_fill!(L0, ho_margin(th, p), w, K, P0, nthreads)
+        c = L1.wcell[1] + 1
+        return (P1[(c - rmax):c], P0[L0.wcell[1] + 1])
+    finally
+        gate === nothing || ho_gate_release!(gate, need)
+    end
 end
 
 """
@@ -199,7 +227,8 @@ Law g(r | hist) of the carried-over part R (r = 0..rmax, position r + 1): X_t = 
 Z ~ GP(theta_{newest}, eta) independent of R, so q(x | hist) = sum_r g(r) z(x - r). rmax starts at least at
 `rmin`, is at most sum(hist) and grows until g carries 1 - 1e-14 of its mass.
 """
-function ho_rlaw(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, hist::AbstractVector{<:Integer}, rmin::Int)
+function ho_rlaw(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, hist::AbstractVector{<:Integer}, rmin::Int;
+        gate = nothing)
     top = 1 << p
     th = float.(theta)
     th[top + 1] = 0
@@ -207,13 +236,11 @@ function ho_rlaw(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, his
     hmax = maximum(hist)
     mR = max(hsum / p - theta[top + 1] / (1 - eta), 1.0)
     rmax = min(max(max(rmin, 1), ceil(Int, mR + 10 * sqrt(mR) / (1 - eta)^1.5)), hsum)
-    m = ho_margin(th, p)
     while true
         Ke = gp ? max(hmax, rmax) : 1
         w = ho_borel(float(eta), Ke, gp)
-        P0 = ho_table(m, w, Ke, Tuple(hist .+ 1))
-        P1 = ho_table(th, w, Ke, (Tuple(hist .+ 1)..., rmax + 1))
-        g = [P1[(hist .+ 1)..., r + 1] / P0[end] for r in 0:rmax]
+        run, den = ho_cond_run(p, th, w, Ke, hist, rmax; gate = gate)
+        g = run ./ den
         mass, mean, m2 = sum(g), sum((0:rmax) .* g), sum((0:rmax) .^ 2 .* g)
         (rmax >= hsum || !(mass < 1 - 1e-14)) && return g
         sd = sqrt(max(m2 / mass - (mean / mass)^2, 0.0))
@@ -241,8 +268,9 @@ Exact conditional mean and variance of X_t given the history: E R + theta/(1-eta
 Var R + theta/(1-eta)^3, with R the carried-over part (summed over its whole support) and theta the rate of
 the component that has no lag.
 """
-function ho_cond_moments(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, hist::AbstractVector{<:Integer})
-    g = ho_rlaw(p, theta, eta, gp, hist, min(sum(hist), HO_MAX_COUNT))
+function ho_cond_moments(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, hist::AbstractVector{<:Integer};
+        gate = nothing)
+    g = ho_rlaw(p, theta, eta, gp, hist, min(sum(hist), HO_MAX_COUNT); gate = gate)
     r = 0:(length(g) - 1)
     mr = sum(r .* g)
     vr = sum((r .- mr) .^ 2 .* g)

@@ -128,5 +128,34 @@ include("fixtures/generic_fixtures.jl")
         @test_throws ArgumentError Coconots.ho_eval(Coconots.HOProblem(y2, 2), q, true)
     end
 
+    @testset "memory limit, gate and single-window tables" begin
+        old = Coconots.ho_mem_limit(8e9)
+        @test Coconots.HO_MEM_LIMIT[] == max(min(8e9, 0.4 * Sys.total_memory()), Coconots.HO_MEM_CAP)
+        Coconots.ho_mem_limit(-123.0)
+        @test Coconots.HO_MEM_LIMIT[] == 123.0
+        Coconots.ho_mem_limit(-old)
+        @test Coconots.HO_MEM_LIMIT[] == old
+        @test Coconots.ho_with_mem_limit(() -> Coconots.HO_MEM_LIMIT[], 0) == Coconots.HO_MEM_CAP
+        @test Coconots.HO_MEM_LIMIT[] == old
+        gate = Coconots.HOMemGate(1000.0, 0.5)
+        Coconots.ho_gate_acquire!(gate, 300.0)
+        waiter = Threads.@spawn Coconots.ho_gate_acquire!(gate, 300.0)   # 200 free: waits
+        sleep(0.1)
+        @test !istaskdone(waiter)
+        Coconots.ho_gate_release!(gate, 300.0)
+        wait(waiter)
+        @test gate.free == 200.0
+        # the closure tables of one window give the dense table values
+        th = Coconots.ho_clamp_rates(2.0 .* Coconots.ho_rates([0.2, 0.1, 0.15], 2))
+        for (gp, K) in ((false, 1), (true, 7))
+            w = Coconots.ho_borel(gp ? 0.2 : 0.0, K, gp)
+            run, den = Coconots.ho_cond_run(2, th, w, K, [4, 3], 6)
+            P1 = Coconots.ho_table(th, w, K, (5, 4, 7))
+            P0 = Coconots.ho_table(Coconots.ho_margin(th, 2), w, K, (5, 4))
+            @test run ≈ [P1[5, 4, r + 1] for r in 0:6] rtol = 1e-12
+            @test den ≈ P0[end] rtol = 1e-12
+        end
+    end
+
     @info "generic fast evaluation: maximum errors" maxerr
 end

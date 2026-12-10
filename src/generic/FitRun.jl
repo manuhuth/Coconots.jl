@@ -318,8 +318,11 @@ function ho_polish(ctx::HOFitCtx, q0::Vector{Float64}, ui::Matrix{Float64}, ci::
     start = clamp.(q0, lower, upper)
     feasible(start) || return orig
     res = try
-        lbfgsb(fg, start; m = lmm, lb = lower, ub = upper, factr = 1e5, pgtol = 0.0, maxiter = maxit,
-            maxfun = typemax(Int32), iprint = -1)
+        # the Fortran code writes "ascent direction in projection" to unit 6 whatever iprint is: silence fd 1
+        redirect_stdout(devnull) do
+            lbfgsb(fg, start; m = lmm, lb = lower, ub = upper, factr = 1e5, pgtol = 0.0, maxiter = maxit,
+                maxfun = typemax(Int32), iprint = -1)
+        end
     catch
         HO_FIT_RETHROW[] && rethrow()
         nothing
@@ -470,14 +473,7 @@ const HO_STATUS_TEXT = Dict(
                  "interior of the parameter set for this series",
     :no_decrease => "no decrease of the likelihood along the step")
 
-"""
-    ho_fit(type, order, data; xreg = nothing, start = nothing, b_beta = -10, link = "log", threads)
-
-Fit of the generic order-p (Generalized) Poisson model (type "Poisson" or "GP", order 1 to 4) by maximum
-likelihood: box-constrained L-BFGS-B, then the active-set Newton method with certificate, standard errors on the
-active face, extra runs from other starts. Port of cocoReg_ho of the R package. Returns a HOFit.
-"""
-function ho_fit(type::AbstractString, order::Integer, data::AbstractVector{<:Real};
+function ho_fit_impl(type::AbstractString, order::Integer, data::AbstractVector{<:Real};
         xreg::Union{Nothing, AbstractMatrix{<:Real}} = nothing, start::Union{Nothing, AbstractVector{<:Real}} = nothing,
         b_beta::Real = -10.0, link::AbstractString = "log", threads::Int = Threads.nthreads())
     t_start = time()
@@ -577,6 +573,19 @@ function ho_fit(type::AbstractString, order::Integer, data::AbstractVector{<:Rea
         end
     end
     return ho_finish(ctx, nt, names, type, p, link, t_start)
+end
+
+"""
+    ho_fit(type, order, data; xreg = nothing, start = nothing, b_beta = -10, link = "log", threads)
+
+Fit of the generic order-p (Generalized) Poisson model (type "Poisson" or "GP", order 1 to 4) by maximum
+likelihood: box-constrained L-BFGS-B, then the active-set Newton method with certificate, standard errors on the
+active face, extra runs from other starts. Port of cocoReg_ho of the R package. Returns a HOFit.
+"""
+function ho_fit(type::AbstractString, order::Integer, data::AbstractVector{<:Real}; kwargs...)
+    # tables up to 8 GB or 40 percent of the physical memory for the call (the limit of 2 GB applies otherwise), as
+    # cocoReg_ho of the R package; above it the fit stops with the memory error, at once (see ho_fit_check_mem)
+    return ho_with_mem_limit(() -> ho_fit_impl(type, order, data; kwargs...), 8e9)
 end
 
 # estimate, derivatives, standard errors and warnings from the best run

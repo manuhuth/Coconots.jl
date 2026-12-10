@@ -67,13 +67,16 @@ function ho_assess(p::Int, gp::Bool, lambda::Union{Real, AbstractVector{<:Real}}
     queue = sortperm(npr; rev = true, alg = MergeSort)   # largest tables first, ties in order of appearance
     res = zeros(n, 7)
     capped = zeros(Bool, ng)
+    # the tables of one history are charged to a budget shared by the workers (MemGate of ho_assess): the result
+    # is outside of it, a worker waits until its tables fit
+    gate = HOMemGate(max(0.25 * HO_MEM_CAP, HO_MEM_CAP - (8.0 * 7 * n + 16.0 * n + 1e6)), HO_WORK_SHARE)
     next = Threads.Atomic{Int}(0)
     function worker()
         while true
             pos = Threads.atomic_add!(next, 1) + 1
             pos > ng && return
             g = queue[pos]
-            ho_assess_group!(res, rows[g], g, capped, p, gp, lam(rows[g][1]), unit, eta, data, lower, tol, moments)
+            ho_assess_group!(res, rows[g], g, capped, p, gp, lam(rows[g][1]), unit, eta, data, lower, tol, moments, gate)
         end
     end
     nw = max(1, min(nthreads, ng))
@@ -89,13 +92,13 @@ function ho_assess(p::Int, gp::Bool, lambda::Union{Real, AbstractVector{<:Real}}
 end
 
 # pmf of one history (rows R share it) with the growing summation range, written to the rows of res
-function ho_assess_group!(res, R, g, capped, p, gp, lam, unit, eta, data, lower, tol, moments)
+function ho_assess_group!(res, R, g, capped, p, gp, lam, unit, eta, data, lower, tol, moments, gate = nothing)
     i0 = R[1]
     theta = lam .* unit
     hist = Int.(data[i0:(i0 + p - 1)])
     K = max(lower, 1, maximum(data[i + p] for i in R))
     gr = Float64[]
-    p > 1 && (gr = ho_rlaw(p, theta, eta, gp, hist, maximum(data[i + p] for i in R)))
+    p > 1 && (gr = ho_rlaw(p, theta, eta, gp, hist, maximum(data[i + p] for i in R); gate = gate))
     d = Float64[]
     while true
         if p > 1
@@ -127,7 +130,7 @@ function ho_assess_group!(res, R, g, capped, p, gp, lam, unit, eta, data, lower,
             mean_ += theta[(1 << p) + 1] / (1 - eta)
             var_ += theta[(1 << p) + 1] / (1 - eta)^3
         else
-            mean_, var_ = ho_cond_moments(p, theta, eta, gp, hist)
+            mean_, var_ = ho_cond_moments(p, theta, eta, gp, hist; gate = gate)
         end
     end
     for i in R

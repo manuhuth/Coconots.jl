@@ -21,6 +21,77 @@ const HO_LEVEL_PAR_WORK = 1.0e5
 const HO_DENSE_INDEX = Ref(1 << 24)
 # memory limit that the layout checks apply (bytes)
 const HO_MEM_LIMIT = Ref(HO_MEM_CAP)
+# memory budget of the simulators for the cache and the table workspaces together (bytes)
+const HO_SIM_BUDGET = Ref(HO_MEM_CAP)
+# share of the assessment budget that the workspaces of the workers hold together
+const HO_WORK_SHARE = 0.85
+
+"""
+    ho_mem_limit(bytes)
+
+Set the memory limit of the table checks (HO_MEM_LIMIT) and return the previous value (as ho_mem_limit of the R
+package): `bytes <= 0` the default HO_MEM_CAP, never below it and not above 40 percent of the physical memory; a
+negative argument sets exactly `-bytes` (tests). The limit is global: concurrent calls share it.
+"""
+function ho_mem_limit(bytes::Real)
+    old = HO_MEM_LIMIT[]
+    if bytes < 0
+        HO_MEM_LIMIT[] = -float(bytes)
+        return old
+    end
+    lim = bytes > 0 ? float(bytes) : HO_MEM_CAP
+    lim = min(lim, 0.4 * Float64(Sys.total_memory()))
+    HO_MEM_LIMIT[] = max(lim, HO_MEM_CAP)
+    return old
+end
+
+# run f() with the limit of ho_mem_limit(bytes); the previous value is restored on exit
+function ho_with_mem_limit(f, bytes::Real)
+    old = ho_mem_limit(bytes)
+    try
+        return f()
+    finally
+        HO_MEM_LIMIT[] = old
+    end
+end
+
+"""
+    HOMemGate(hard, share)
+
+Budget shared by concurrent workers (MemGate of higher_order.cpp): `hard` is the largest request that is granted
+when nothing else is held, `hard * share` the budget of all workers. A worker waits until its request fits.
+"""
+mutable struct HOMemGate
+    cond::Threads.Condition
+    hard::Float64
+    cap::Float64
+    free::Float64
+end
+HOMemGate(hard::Real, share::Real) = HOMemGate(Threads.Condition(), float(hard), float(hard) * share, float(hard) * share)
+
+function ho_gate_acquire!(g::HOMemGate, bytes::Real)
+    lock(g.cond)
+    try
+        while g.free < min(bytes, g.cap)
+            wait(g.cond)
+        end
+        g.free -= bytes
+    finally
+        unlock(g.cond)
+    end
+    return nothing
+end
+
+function ho_gate_release!(g::HOMemGate, bytes::Real)
+    lock(g.cond)
+    try
+        g.free += bytes
+        notify(g.cond)
+    finally
+        unlock(g.cond)
+    end
+    return nothing
+end
 
 function ho_check_limit(bytes::Real, p::Int; atleast::Bool = false)
     bytes > HO_MEM_LIMIT[] && throw(ErrorException("coconots: the order-$p recursion needs " *

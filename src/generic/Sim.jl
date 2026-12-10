@@ -10,8 +10,22 @@
 using Statistics: quantile
 
 const HO_UNIT_ROOT_TOL = 1e-7
-# bytes of the per-history cache of conditional cdfs, at most
+# bytes of the per-history cache of conditional cdfs, at most (and 0.128 of the budget HO_SIM_BUDGET)
 const HO_SIM_CACHE_MAX = 2.56e8
+ho_sim_cache_cap() = min(HO_SIM_CACHE_MAX, HO_SIM_BUDGET[] * 0.128)
+
+"""
+    ho_sim_budget(bytes)
+
+Set the memory budget of the simulators for the cache and the table workspaces together (bytes <= 0: the default
+HO_MEM_CAP) and return the previous value. A single window table larger than the budget is still built, up to the
+limit of ho_mem_limit (a warning reports it). For tests.
+"""
+function ho_sim_budget(bytes::Real)
+    old = HO_SIM_BUDGET[]
+    HO_SIM_BUDGET[] = bytes > 0 ? float(bytes) : HO_MEM_CAP
+    return old
+end
 
 # run f(i) for i in order (a permutation of the item indices) on up to `cores` tasks, each pulling the next
 # item from a shared counter
@@ -103,21 +117,11 @@ function ho_check_sim_mean(p::Int, alpha::AbstractVector{<:Real}, eta::Real, lam
 end
 
 # conditional cdf of the carried-over part given a history, rates th by mask (innovation rate not used)
-function ho_sim_rcdf(p::Int, th::AbstractVector{<:Real}, eta::Real, gp::Bool, hist::AbstractVector{<:Integer})
-    return cumsum(ho_rlaw(p, th, eta, gp, hist, 1))
+function ho_sim_rcdf(p::Int, th::AbstractVector{<:Real}, eta::Real, gp::Bool, hist::AbstractVector{<:Integer}, gate = nothing)
+    return cumsum(ho_rlaw(p, th, eta, gp, hist, 1; gate = gate))
 end
 
-"""
-    generic_sim(type, order, par, n; xreg = nothing, init = nothing, link = "log", nrep = nothing,
-                rng = Random.default_rng(), cores = Threads.nthreads())
-
-Simulation of the generic order 1-4 model. `par` in the R layout: `[lambda] alpha [eta] [beta]` (lambda only
-without covariates; with `xreg` lambda_t = link(xreg_t' beta)). Without covariates and `init` the first
-p values are an exact draw from the stationary law, there is no burn-in. With `init` (at least p values, the last
-p are used) the output has `n` values after them. With covariates and no `init` the start values are
-GP(lambda_t, eta) and a warning is given. Returns a vector (`nrep === nothing`) or an nrep x n matrix.
-"""
-function generic_sim(type::AbstractString, order::Integer, par::AbstractVector{<:Real}, n::Integer;
+function generic_sim_impl(type::AbstractString, order::Integer, par::AbstractVector{<:Real}, n::Integer;
         xreg::Union{Nothing, AbstractMatrix{<:Real}} = nothing, init = nothing, link::AbstractString = "log",
         nrep::Union{Nothing, Integer} = nothing, rng::Random.AbstractRNG = Random.default_rng(),
         cores::Integer = Threads.nthreads())
@@ -151,8 +155,14 @@ function generic_sim(type::AbstractString, order::Integer, par::AbstractVector{<
         lambda = float(par[1])
         mu = lambda / ((1 - sum(alpha)) * (1 - eta))
         ho_check_sim_mean(p, alpha, eta, [lambda], start === nothing ? 0 : start; constant = true)
-        # one dense table of a history at the stationary mean: (mu + 1)^p x (mu + 1) cells
-        ho_check_mem(8 * (mu + 1)^(p + 1), "simulation")
+        # stop at once if the table of a history at the stationary mean alone needs more than 8 GB: about
+        # 2.2 (mu + 1)^(order + 1) bytes (measured at order 4 in C++); the simulation would build larger and
+        # larger tables for minutes before it stops
+        need = 2.2 * (mu + 1)^(p + 1)
+        isfinite(need) && need > 8e9 && p >= 4 &&
+            throw(ErrorException("coconots: the order-$p recursion needs about $(round(need / 1e9; digits = 1)) GB " *
+                "for one evaluation at the stationary mean $(round(mu; digits = 1)), above the cap (the counts are " *
+                "too large for this order)"))
         U0 = rand(rng, nb, nU)
         UR = rand(rng, nb, size_)
         UZ = rand(rng, nb, size_)
@@ -196,6 +206,7 @@ function generic_sim(type::AbstractString, order::Integer, par::AbstractVector{<
         end
         lam_of = t -> lams[rows[t - p]]
     end
+    gate = HOMemGate(HO_SIM_BUDGET[], HO_WORK_SHARE)   # tables of the workers; cache and tables share the budget
     gcache = Dict{Float64, Vector{Float64}}()   # innovation cdf per distinct rate
     caches = Dict{Vector{Int}, Vector{Float64}}()
     cache_bytes = 0.0
@@ -218,7 +229,7 @@ function generic_sim(type::AbstractString, order::Integer, par::AbstractVector{<
             cost = [prod(float.(h .+ 1)) for h in todo]
             order = sortperm(cost; rev = true)
             res = Vector{Vector{Float64}}(undef, length(todo))
-            ho_sim_greedy(i -> (res[i] = ho_sim_rcdf(p, th, eta, gp, todo[i])), order, Int(cores))
+            ho_sim_greedy(i -> (res[i] = ho_sim_rcdf(p, th, eta, gp, todo[i], gate)), order, Int(cores))
             # the step's laws are kept in `caches`; once it exceeds the cap it is emptied after the step
             for i in eachindex(todo)
                 caches[todo[i]] = res[i]
@@ -231,7 +242,7 @@ function generic_sim(type::AbstractString, order::Integer, par::AbstractVector{<
             r = min(searchsortedlast(cdf, UR[b, t]) + 1, length(cdf)) - 1
             data[b, t] = r + ho_sim_invert(zcdf, UZ[b, t], lam, eta)
         end
-        if cache_bytes > HO_SIM_CACHE_MAX
+        if cache_bytes > ho_sim_cache_cap()
             empty!(caches)
             cache_bytes = 0.0
         end
@@ -239,6 +250,22 @@ function generic_sim(type::AbstractString, order::Integer, par::AbstractVector{<
     ho_check_count_limit(data, "simulated")
     out = init === nothing ? data[:, 1:Int(n)] : data[:, (p + 1):(p + Int(n))]
     return nrep === nothing ? vec(out) : out
+end
+
+"""
+    generic_sim(type, order, par, n; xreg = nothing, init = nothing, link = "log", nrep = nothing,
+                rng = Random.default_rng(), cores = Threads.nthreads())
+
+Simulation of the generic order 1-4 model. `par` in the R layout: `[lambda] alpha [eta] [beta]` (lambda only
+without covariates; with `xreg` lambda_t = link(xreg_t' beta)). Without covariates and `init` the first
+p values are an exact draw from the stationary law, there is no burn-in. With `init` (at least p values, the last
+p are used) the output has `n` values after them. With covariates and no `init` the start values are
+GP(lambda_t, eta) and a warning is given. Returns a vector (`nrep === nothing`) or an nrep x n matrix.
+"""
+function generic_sim(args...; kwargs...)
+    # a rare history of large counts needs the table of its whole window for one draw: allow it up to 8 GB or
+    # 40 percent of the physical memory (the evaluation limit of 2 GB applies otherwise), as cocoSim_ho does
+    return ho_with_mem_limit(() -> generic_sim_impl(args...; kwargs...), 8e9)
 end
 
 function ho_check_count_limit(x, what::AbstractString)

@@ -123,10 +123,11 @@ function ho_box_to_nat(z::AbstractVector{<:Real}, p::Int, gp::Bool, cov::Bool)
 end
 
 # ---------------------------------------------------------------------------------------------------------
-# likelihood and derivatives (ForwardDiff behind ho_fit_eval; an adjoint can replace it here)
+# likelihood and derivatives (adjoint ho_eval behind ho_fit_eval; ForwardDiff of ho_fit_nll is the test reference)
 
 struct HOFitSpec
     prob::HOProblem
+    eng::HOEngine   # table structures of the adjoint evaluation; one per fit, not shared between concurrent fits
     p::Int
     gp::Bool
     X::Union{Nothing, Matrix{Float64}}
@@ -136,6 +137,7 @@ struct HOFitSpec
     k::Int
     threads::Int
 end
+HOFitSpec(prob, p, gp, X, link, y, nU, k, threads) = HOFitSpec(prob, HOEngine(prob), p, gp, X, link, y, nU, k, threads)
 
 # greedy work queue: the items in decreasing cost, each worker takes the next one; f(i) writes its own result,
 # so the results do not depend on the number of threads
@@ -242,12 +244,12 @@ struct HOEval
 end
 
 """
-    ho_fit_eval(spec, q, kind, level)
+    ho_fit_eval_fd(spec, q, kind, level)
 
-Value (level 0), value and gradient (1) or value, gradient and Hessian (2) of the negative log-likelihood
-(coordinates as in ho_fit_nll) by forward-mode AD, as a HOEval. Value infinite: zero gradient.
+Reference for ho_fit_eval: value (level 0), value and gradient (1) or value, gradient and Hessian (2) of the negative
+log-likelihood (coordinates as in ho_fit_nll) by forward-mode AD of ho_fit_nll. Used by the tests only.
 """
-function ho_fit_eval(sp::HOFitSpec, q::AbstractVector{<:Real}, kind::Symbol, level::Int)
+function ho_fit_eval_fd(sp::HOFitSpec, q::AbstractVector{<:Real}, kind::Symbol, level::Int)
     f = HONLL(sp, kind)
     qq = Vector{Float64}(q)
     n = length(qq)
@@ -272,21 +274,62 @@ function ho_fit_eval(sp::HOFitSpec, q::AbstractVector{<:Real}, kind::Symbol, lev
 end
 
 """
+    ho_fit_eval(spec, q, kind, level)
+
+Value (level 0), value and gradient (1) or value, gradient and Hessian (2) of the negative log-likelihood as a
+HOEval, by the adjoint of Adjoint.jl (ho_eval) in the natural (:nat) and mean (:mean) coordinates. In the box
+coordinates (:box) the derivatives follow by the chain rule through the box-to-natural map, as eval_b in the R
+fit. Value infinite: zero gradient.
+"""
+function ho_fit_eval(sp::HOFitSpec, q::AbstractVector{<:Real}, kind::Symbol, level::Int)
+    qq = Vector{Float64}(q)
+    cov = sp.X !== nothing
+    kw = (xreg = sp.X, link = sp.link, mean = kind === :mean, nthreads = sp.threads)
+    grad = level == 0 ? :none : level == 1 ? :gradient : :hessian
+    if kind !== :box
+        r = ho_eval(sp.eng, qq, sp.gp; kw..., grad = grad)
+        v = Float64(r.value)
+        g = r.gradient === nothing ? nothing : (isfinite(v) ? Vector{Float64}(r.gradient) : zeros(length(qq)))
+        H = r.hessian === nothing ? nothing : Matrix{Float64}(r.hessian)
+        return HOEval(v, g, H)
+    end
+    tonat(z) = ho_box_to_nat(z, sp.p, sp.gp, cov)
+    nat = Vector{Float64}(tonat(qq))
+    r = ho_eval(sp.eng, nat, sp.gp; kw..., grad = grad)
+    v = Float64(r.value)
+    level == 0 && return HOEval(v, nothing, nothing)
+    isfinite(v) || return HOEval(v, zeros(length(qq)), level == 2 ? fill(NaN, length(qq), length(qq)) : nothing)
+    J = ForwardDiff.jacobian(tonat, qq)
+    gn = r.gradient::Vector{Float64}
+    g = J' * gn
+    level == 1 && return HOEval(v, g, nothing)
+    n = length(qq)
+    D = reshape(ForwardDiff.jacobian(z -> vec(ForwardDiff.jacobian(tonat, z)), qq), n, n, n)   # d^2 nat_k / dz_i dz_j
+    H = J' * (r.hessian::Matrix{Float64}) * J
+    for k in 1:n
+        H .+= gn[k] .* D[k, :, :]
+    end
+    return HOEval(v, g, (H + H') / 2)
+end
+
+"""
     ho_fit_check_mem(spec)
 
-Early error if the tables of one Hessian pass (dual numbers, a chunk of 8 tangents inside 8) of the largest window
-need more than the cap of one table (HO_MEM_CAP), as the check at the start of the R fit.
+Early error if the tables of one Hessian pass (dual numbers, twice the size of the values) do not fit the memory limit
+(HO_MEM_LIMIT, 8 GB or 40 percent of the RAM during a fit), as the check at the start of the R fit: the layouts of the
+engine are built here, so that a fit above the limit ends in seconds.
 """
 function ho_fit_check_mem(sp::HOFitSpec)
-    sp.p == 1 && return nothing
-    n = (sp.X === nothing ? 1 : 0) + sp.nU + sp.gp + sp.k
-    per_cell = 8.0 * (min(n, 8) + 1)^2
-    win = sp.prob.win
-    cells = if sp.X === nothing
-        prod(Float64.(vec(maximum(win; dims = 1)) .+ 1))
-    else
-        maximum(prod(Float64.(win[t, :] .+ 1)) for t in axes(win, 1))
+    eng = sp.eng
+    Ke = sp.gp ? max(sp.prob.K, 1) : 1
+    if sp.X === nothing
+        ho_ensure_shared!(eng, Ke)
+        L1, L0 = eng.L1, eng.L0
+        ho_check_limit(ho_layout_bytes(L1) + ho_layout_bytes(L0) + 16.0 * (L1.ncells + L0.ncells) + 1e6, sp.p)
+    elseif sp.p > 1
+        ho_ensure_windows!(eng, Ke)
+        W1, W0 = eng.W1::HOWinSet, eng.W0::HOWinSet
+        ho_check_limit(16.0 * (W1.maxcells + W0.maxcells) + ho_winset_bytes(W1) + ho_winset_bytes(W0) + 1e6, sp.p)
     end
-    ho_check_mem(cells * per_cell, "Hessian pass")
     return nothing
 end
