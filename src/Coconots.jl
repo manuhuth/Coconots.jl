@@ -24,6 +24,8 @@ include("CocoSim.jl")
 include("CocoPredict.jl")
 include("CocoBoot.jl")
 include("Scores.jl")
+include("generic/Rates.jl")
+include("generic/Recursion.jl")
 include("PreCompilation.jl")
 
 end

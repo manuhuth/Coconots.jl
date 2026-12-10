@@ -483,3 +483,4 @@ end
 end
 
 include("simulation.jl")
+include("generic_core.jl")
