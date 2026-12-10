@@ -1,5 +1,3 @@
-export cocoPit, compute_scores
-
 function _fit_eta(cocoReg_fit)
     order = Int(cocoReg_fit["order"])
     cocoReg_fit["type"] == "Poisson" && return 0.0
@@ -110,7 +108,7 @@ function _score_terms(pmf::AbstractVector, x::Int, max_x::Int)
 end
 
 """
-    cocoPit(cocoReg_fit, n_bins=21)
+    _cocoPit_legacy(cocoReg_fit, n_bins=21)
 
 Non-randomized Probability Integral Transform histogram of a fitted model
 (Czado et al., 2009). Each observation's cumulative transition probabilities
@@ -119,7 +117,7 @@ full history, `t = order + 1, ..., n`, and is the mean over these `n - order`
 time points (as coconots' `cocoPit`). Returns a `Dict` with keys
 `"Pit_values"` and `"bins"`.
 """
-function cocoPit(cocoReg_fit, n_bins = 21)
+function _cocoPit_legacy(cocoReg_fit, n_bins = 21)
     n_bins = Int(n_bins)
     data = Int.(cocoReg_fit["data"])
     n = length(data)
@@ -172,7 +170,7 @@ function get_pit_value(Px, Pxm1, u)
 end
 
 """
-    compute_scores(cocoReg_fit, max_x=50)
+    _compute_scores_legacy(cocoReg_fit, max_x=50)
 
 Logarithmic, quadratic and ranked probability scores of a fitted model. For
 each observation the transition pmf on `0:max_x` is computed once and all
@@ -182,7 +180,7 @@ from scratch, making this quadratic in `max_x`).
 Returns a `Dict` with keys `"logarithmic_score"`, `"quadratic_score"` and
 `"ranked_probability_score"`.
 """
-function compute_scores(cocoReg_fit, max_x = 50)
+function _compute_scores_legacy(cocoReg_fit, max_x = 50)
     max_x = Int(max_x)
     data = Int.(cocoReg_fit["data"])
     n = length(data)

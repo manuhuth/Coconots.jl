@@ -23,8 +23,8 @@ end
             ("Poisson", 2, [0.01, 0.01, 0.01]), ("GP", 2, [0.01, 0.01, 0.01, 0.1]))
         for t0 in (1, order, 10, n)
             Random.seed!(100 + t0)
-            x = cocoSim(type, order, vcat(dyn, _SPIKE_BETA), n,
-                _spike_covariates(n, t0), "log", 0)
+            x = cocoSim(type, order, vcat(dyn, _SPIKE_BETA), n;
+                covariates = _spike_covariates(n, t0), link = "log", n_burn_in = 0, legacy = true)
             @test length(x) == n
             @test argmax(x) == t0
             @test x[t0] > 40
@@ -38,7 +38,7 @@ end
     covariates = hcat(ones(5), collect(range(0, 1; length = 5)))
     lambda_t = exp.(covariates * par[5:6])
     Random.seed!(3)
-    x = cocoSim("GP", 2, par, 5, covariates, "log", 0)
+    x = cocoSim("GP", 2, par, 5; covariates = covariates, link = "log", n_burn_in = 0, legacy = true)
     Random.seed!(3)
     u1 = rand()
     u2 = rand()
@@ -92,8 +92,8 @@ end
         Coconots._set_rate!(s, lam)
         @test_throws ArgumentError Coconots._draw_innovation!(s, u)
     end
-    @test_throws ArgumentError cocoSim("GP", 1, [0.2, 0.2, 300.0], 20)
-    @test_throws ArgumentError cocoSim("Poisson", 2, [0.2, 0.1, 0.2, 300.0], 20)
+    @test_throws ArgumentError cocoSim("GP", 1, [300.0, 0.2, 0.2], 20; legacy = true)
+    @test_throws ArgumentError cocoSim("Poisson", 2, [300.0, 0.2, 0.1, 0.2], 20; legacy = true)
     # thinning parts: u = 1 gives the support maximum
     @test Coconots.draw_random_g_r_y_variable(1.0, 5, 0.5, 0.2, 1.0) == 5
     @test Coconots.draw_random_g_r_y_z_variable(1.0, 3, 2, 1.0, 0.3, 0.1, 0.2, 0.2,
@@ -103,9 +103,9 @@ end
 @testset "simulation: non-positive rates are an error" begin
     n = 30
     covariates = hcat(ones(n), vcat(ones(n - 1), -10.0))  # 1 + 0.5 x = -4 at t = n
-    @test_throws ErrorException cocoSim("Poisson", 1, [0.2, 1.0, 0.5], n, covariates,
-        "identity", 0)
-    @test_throws ErrorException cocoSim("GP", 2, [0.2, 0.1, 0.2, 0.2, 1.0, 0.5], n,
-        covariates, "identity", 0)
-    @test_throws ErrorException cocoSim("Poisson", 1, [0.2, -1.0], n)
+    @test_throws ErrorException cocoSim("Poisson", 1, [0.2, 1.0, 0.5], n;
+        covariates = covariates, link = "identity", n_burn_in = 0, legacy = true)
+    @test_throws ErrorException cocoSim("GP", 2, [0.2, 0.1, 0.2, 0.2, 1.0, 0.5], n;
+        covariates = covariates, link = "identity", n_burn_in = 0, legacy = true)
+    @test_throws ErrorException cocoSim("Poisson", 1, [-1.0, 0.2], n; legacy = true)
 end

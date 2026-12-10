@@ -1,5 +1,3 @@
-export compute_partial_autocorrelation, cocoBoot, compute_random_pacfs
-
 """
     compute_partial_autocorrelation(x, lags)
 
@@ -9,13 +7,13 @@ historical name for interface stability.
 compute_partial_autocorrelation(x, lags) = autocor(x, lags, demean = true)
 
 """
-    cocoBoot(cocoReg_fit, lags=[1:1:21;], n_bootstrap=400, alpha=0.05, n_burn_in=200)
+    _cocoBoot_legacy(cocoReg_fit, lags=[1:1:21;], n_bootstrap=400, alpha=0.05, n_burn_in=200)
 
 Parametric-bootstrap acceptance envelope of the autocorrelation function of a
 fitted model. Returns a `Dict` with keys `"lower"`, `"upper"`,
 `"in_interval"`, `"pacf_data"`, `"pacfs"` and `"lags"`.
 """
-function cocoBoot(cocoReg_fit, lags = [1:1:21;], n_bootstrap = 400, alpha = 0.05,
+function _cocoBoot_legacy(cocoReg_fit, lags = [1:1:21;], n_bootstrap = 400, alpha = 0.05,
         n_burn_in = 200, store_matrix = Array{Float64}(undef, length(lags), 2))
     n = length(cocoReg_fit["data"])
     _check_count_limit(cocoReg_fit["data"])

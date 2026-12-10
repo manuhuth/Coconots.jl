@@ -1,7 +1,5 @@
-export cocoPredictOneStep, cocoForwardSim, cocoPredictKsteps
-
 """
-    cocoPredictOneStep(cocoReg_fit, x=0:10, covariates=nothing)
+    _cocoPredictOneStep_legacy(cocoReg_fit, x=0:10, covariates=nothing)
 
 One-step-ahead predictive distribution of a fitted model over the candidate
 counts `x`. The full transition pmf is computed in a single pass and reused
@@ -10,7 +8,7 @@ for the mode and median.
 Returns a `Dict` with keys `"probabilities"`, `"x"`, `"prediction_mode"` and
 `"prediction_median"`.
 """
-function cocoPredictOneStep(cocoReg_fit, x = 0:10, covariates = nothing)
+function _cocoPredictOneStep_legacy(cocoReg_fit, x = 0:10, covariates = nothing)
     lambda = get_lambda(cocoReg_fit, true)
     if !isnothing(covariates)
         link_function = get_link_function(cocoReg_fit["link"])
@@ -98,14 +96,14 @@ function cocoForwardSim(n, x_prev, type, order, parameter, covariates = nothing,
 end
 
 """
-    cocoPredictKsteps(cocoReg_fit, k, number_simulations=500, covariates=nothing,
+    _cocoPredictKsteps_legacy(cocoReg_fit, k, number_simulations=500, covariates=nothing,
                       link="log", matrix_fill=zeros(Int(number_simulations), Int(k)))
 
 k-step-ahead predictive distribution by parametric forward simulation.
 Returns a `Dict` with a `DataFrame` of values and relative frequencies per
 step (keys `"prediction_1"`, ..., plus `"length"`).
 """
-function cocoPredictKsteps(cocoReg_fit, k, number_simulations = 500,
+function _cocoPredictKsteps_legacy(cocoReg_fit, k, number_simulations = 500,
         covariates = nothing, link = "log",
         matrix_fill = zeros(Int(number_simulations), Int(k)))
     type = cocoReg_fit["type"]

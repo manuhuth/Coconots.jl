@@ -1,4 +1,3 @@
-export cocoReg
 
 function _validate_reg_inputs(type, order)
     type in ("GP", "Poisson") ||
@@ -434,7 +433,7 @@ end
 (cache::_PrimalValueCache)(u::AbstractVector) = cache.f(u)
 
 """
-    cocoReg(type, order, data, covariates=nothing, starting_values=nothing,
+    _cocoReg_legacy(type, order, data, covariates=nothing, starting_values=nothing,
             link_function="log", lower_bound_covariates=-Inf, max_loop=nothing,
             optimizer=nothing; adtype=Optimization.AutoForwardDiff(),
             box_constrained=false, solve_kwargs...)
@@ -466,7 +465,7 @@ Returns a `Dict` with keys `"parameter"`, `"covariance_matrix"`, `"se"`,
 `"starting_values"`, `"optimizer"`, `"lower_bounds"`, `"upper_bounds"`,
 `"optimization"` and `"max_loop"`.
 """
-function cocoReg(type, order, data, covariates = nothing, starting_values = nothing,
+function _cocoReg_legacy(type, order, data, covariates = nothing, starting_values = nothing,
         link_function = "log", lower_bound_covariates = -Inf, max_loop = nothing,
         optimizer = nothing; adtype = Optimization.AutoForwardDiff(),
         box_constrained::Bool = false, solve_kwargs...)

@@ -6,7 +6,7 @@ using Statistics: cor, mean, quantile!, var
 using StatsBase: autocor
 using DataFrames: DataFrame
 using FreqTables
-using SpecialFunctions: logfactorial
+using SpecialFunctions: SpecialFunctions, logfactorial
 using ForwardDiff
 using Optimization
 using OptimizationOptimJL
@@ -24,6 +24,16 @@ include("CocoSim.jl")
 include("CocoPredict.jl")
 include("CocoBoot.jl")
 include("Scores.jl")
+include("generic/Rates.jl")
+include("generic/Recursion.jl")
+include("generic/Layout.jl")
+include("generic/Adjoint.jl")
+include("generic/Newton.jl")
+include("generic/Fit.jl")
+include("generic/FitRun.jl")
+include("generic/Sim.jl")
+include("generic/Assess.jl")
+include("API.jl")
 include("PreCompilation.jl")
 
 end
