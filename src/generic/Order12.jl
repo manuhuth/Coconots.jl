@@ -33,17 +33,27 @@ struct HOUnit
     row::Int               # row of xreg
     w::Vector{HOWindow}    # sorted by c
     d::Vector{HOPair}
+    sn::Int                # sum of all counts of the windows, of those without x_t; largest count
+    sd::Int
+    top::Int
 end
 
 function ho_units(prob::HOProblem, xreg::Union{Nothing, Matrix{Float64}})
     p, win = prob.p, prob.win
-    # rows equal up to rounding (2^-36 of the largest entry of the column in the rows used): sin(2 pi t / 12) at
-    # t = 1, 13, ... differs in the last bits
-    top = xreg === nothing ? Float64[] : max.(vec(maximum(abs, @view(xreg[p .+ axes(win, 1), :]); dims = 1)), floatmin())
+    # rows equal up to rounding (2^-36 of the median size of the entries of the column in the rows used, without zeros, exact
+    # or up to rounding; not of the largest one, which can be a code for a missing value): sin(2 pi t / 12) at t = 1, 13, ...
+    # differs in the last bits
+    function typical(x)
+        x = sort!(filter!(>(0), abs.(x)))
+        isempty(x) && return 1.0
+        filter!(>=(1e-12 * x[3 * length(x) ÷ 4 + 1]), x)
+        return x[length(x) ÷ 2 + 1]
+    end
+    typ = xreg === nothing ? Float64[] : [typical(xreg[p .+ axes(win, 1), j]) for j in axes(xreg, 2)]
     seen = Dict{Vector{Float64}, Int}()
     members = Vector{Int}[]
     for i in axes(win, 1)
-        u = get!(seen, xreg === nothing ? Float64[] : round.(xreg[p + i, :] ./ top .* 2.0^36) .+ 0.0) do   # + 0.0: no -0
+        u = get!(seen, xreg === nothing ? Float64[] : round.(xreg[p + i, :] ./ typ .* 2.0^36) .+ 0.0) do   # + 0.0: no -0
             push!(members, Int[])
             length(members)
         end
@@ -59,7 +69,8 @@ function ho_units(prob::HOProblem, xreg::Union{Nothing, Matrix{Float64}})
             nd[kd] = get(nd, kd, 0) + 1
         end
         HOUnit(p + first(idx), [HOWindow(k..., nw[k]) for k in sort!(collect(keys(nw)))],
-            [HOPair(k..., nd[k]) for k in sort!(collect(keys(nd)))])
+            [HOPair(k..., nd[k]) for k in sort!(collect(keys(nd)))], sum(@view win[idx, :]), sum(@view win[idx, 1:p]),
+            maximum(@view win[idx, :]))
     end
 end
 
@@ -90,7 +101,9 @@ struct HOWork12{S <: Real}
     big::Vector{S}
     lo::Vector{Int}
     hi::Vector{Int}
-    sk::Vector{Float64}    # u^(k-3) exp(-k eta) / k! = tk (u sk)^(k-3), sk a power of 2, tk <= 1 (k > 3): no overflow
+    # k > 2: u^(k-3) exp(-k eta) / k! = tk^2 (u sk)^(k-3), sk a power of 2, tk <= 1; as the square of
+    # tk (u sk)^((k-3)/2), which leaves the range of Float64 only if the entry does; k = 1, 2: tk = exp(-k eta) / k!
+    sk::Vector{Float64}
     tk::Vector{Float64}
     f::NTuple{5, Vector{Float64}}   # Poisson: tables and rows of o12_pois_window!
     E::Matrix{Float64}
@@ -109,6 +122,7 @@ function HOWork12{S}(K::Int, eta::Real) where {S}
         s = k <= 3 ? 0 : floor(Int, (E - log2(f)) / (k - 3))
         sk[k] = ldexp(1.0, -s)
         tk[k] = ldexp(f, s * (k - 3) - E)
+        k > 2 && (tk[k] = sqrt(tk[k]))
     end
     n = K + 1 + 2 * O12_PAD
     tab() = Matrix{S}(undef, K + 1, 7)
@@ -179,28 +193,35 @@ end
 @inline o12_chain(v::Float64, a::Float64, b::Float64, th::D, eta::D) where {T, D <: ForwardDiff.Dual{T}} =
     ForwardDiff.Dual{T}(v, a * ForwardDiff.partials(th) + b * ForwardDiff.partials(eta))
 
-function o12_tables!(wk::HOWork12{S}, th::NTuple{L, S}, eta::S, gp::Bool, n::NTuple{L, Int}) where {S, L}
+# tables for k = 0..n[l], the entry k times rho[l]^k
+function o12_tables!(wk::HOWork12{S}, th::NTuple{L, S}, eta::S, gp::Bool, n::NTuple{L, Int},
+        rho::NTuple{L, Float64}) where {S, L}
     P, T, E = wk.p, wk.pt, wk.pe
     @inbounds for l in 1:L
         P[1, l], T[1, l], E[1, l] = one(S), zero(S), zero(S)
         gp && continue
+        t = th[l] * rho[l]
         for k in 1:n[l]
-            T[k + 1, l], E[k + 1, l] = P[k, l], zero(S)
-            P[k + 1, l] = P[k, l] * th[l] * (1 / k)
+            T[k + 1, l], E[k + 1, l] = P[k, l] * rho[l], zero(S)
+            P[k + 1, l] = P[k, l] * t * (1 / k)
         end
     end
     gp || return nothing
     t, e = map(ho_value, th), ho_value(eta)
     @inbounds for k in 1:maximum(n)
-        c = wk.tk[k]
         u = t .+ k * e
         if k == 1
-            d = (t .* c, map(_ -> c, t), t .* -c, map(zero, t), map(_ -> -c, t), t .* c)
+            c = wk.tk[k] .* rho
+            d = (t .* c, c, .-t .* c, map(zero, t), .-c, t .* c)
         elseif k == 2
-            d = (t .* u .* c, (t .+ e) .* 2c, t .* (1 .- u) .* 2c, map(_ -> 2c, t), (1 .- 2 .* (t .+ e)) .* 2c,
-                t .* (u .- 2) .* 4c)
+            c = wk.tk[k] .* rho .* rho
+            d = (t .* u .* c, 2 .* (t .+ e) .* c, 2 .* t .* (1 .- u) .* c, 2 .* c, 2 .* (1 .- 2 .* (t .+ e)) .* c,
+                4 .* t .* (u .- 2) .* c)
         else
-            r = o12_pow(u .* wk.sk[k], k - 3) .* c
+            b = u .* wk.sk[k] .* rho
+            r = o12_pow(b, (k - 3) ÷ 2) .* wk.tk[k]
+            r = r .* r .* (rho .* rho .* rho)
+            iseven(k) && (r = r .* b)
             kr, v = k .* r, t .+ e
             d = (t .* (u .* u .* r), v .* (u .* kr), t .* (k .- 1 .- u) .* (u .* kr), (u .+ (k - 2) .* v) .* kr,
                 (u .+ k .* v .* (k .- 2 .- u)) .* kr, k .* t .* ((k .- 1 .- u) .* (k .- 2 .- u) .- u) .* kr)
@@ -215,9 +236,15 @@ function o12_tables!(wk::HOWork12{S}, th::NTuple{L, S}, eta::S, gp::Bool, n::NTu
     return nothing
 end
 
-# sum_i n_i log D_i over the pairs, D = sum_s p1[lo-s] p1[hi-s] p3[s] (p1, p3: the tables l1, l3), with its derivatives
-# in the two rates and eta
-function o12_pairs(d::Vector{HOPair}, wk::HOWork12{S}, l1::Int, l3::Int, wantg::Bool) where {S}
+# Range of a sum P of products of nonnegative table entries, by lp = log P and the log of the product of the largest
+# entries: what is lost below the range of Float64 is at most about 1e-317 of that product. As p(k; th) <= exp(th), the sum
+# of the rates of all factors is an upper bound of it: the first test (the probability of the window is above 1e-300).
+o12_in_range(lp::Float64, ltop::Float64) = lp > ltop - 690 && isfinite(lp)
+o12_log_max(P::Matrix, l::Int, n::Int) = log(maximum(ho_value, @view P[1:(n + 1), l]))   # largest entry k = 0..n of table l
+
+# sum_i n_i log D_i over the pairs, D = sum_s p1[lo-s] p1[hi-s] p3[s] (p1, p3: the tables l1, l3; rates: twice the first rate
+# and the second one), with its derivatives in the two rates and eta. NaN if terms have left the range of Float64
+function o12_pairs(d::Vector{HOPair}, wk::HOWork12{S}, l1::Int, l3::Int, rates::Float64, wantg::Bool) where {S}
     P, T, E = wk.p, wk.pt, wk.pe
     val = g1 = g3 = ge = zero(S)
     for q in d
@@ -233,6 +260,10 @@ function o12_pairs(d::Vector{HOPair}, wk::HOWork12{S}, l1::Int, l3::Int, wantg::
             a3 = muladd(T[s + 1, l3], fg, a3)
             ae = muladd(E[i, l1], gk, muladd(E[j, l1], fk, muladd(E[s + 1, l3], fg, ae)))
         end
+        lD = ho_value(log(D))
+        if !o12_in_range(lD, rates) && ho_value(D) != 0 && !o12_in_range(lD, 2 * o12_log_max(P, l1, q.hi) + o12_log_max(P, l3, q.lo))
+            return S(NaN), g1, g3, ge
+        end
         val += q.n * log(D)
         wantg || continue
         f = o12_ratio(q.n, D)
@@ -243,11 +274,30 @@ function o12_pairs(d::Vector{HOPair}, wk::HOWork12{S}, l1::Int, l3::Int, wantg::
     return val, g1, g3, ge
 end
 
+# Scaling of the tables, for means far above the counts or rates close to 0, whose entries p(k; th) or products of them leave
+# the range of Float64. The entries k of a component that belongs to s elements of the window times rho^(s k) give every
+# term of a window or lag sum the same factor rho^(sum of its counts). The power of 2 rho with a mean count of about y, c the
+# rates of the components of one count by s:
+function o12_scale(c1::Float64, c2::Float64, c3::Float64, y::Float64)
+    r = 1.0
+    (c1 > 1e-150 && c2 >= 0 && c3 >= 0 && isfinite(c1 + c2 + c3)) || return r   # (1e-150: range of the derivatives)
+    count(r) = r * (c1 + r * (c2 + r * c3))
+    while count(r) > y
+        r /= 2
+    end
+    while count(2 * r) <= y
+        r *= 2
+    end
+    return r
+end
+
 # ------------------------------------------------------------------ order 1
-function o12_one!(wk::HOWork12{S}, un::HOUnit, th::Vector{S}, eta::S, gp::Bool, wantg::Bool, gth::Vector{S}) where {S}
+# rho: scaling of the sums in the numerator and in the denominator of q (1: none); its factors stay in the result
+function o12_one!(wk::HOWork12{S}, un::HOUnit, th::Vector{S}, eta::S, gp::Bool, rho::NTuple{2, Float64}, wantg::Bool,
+        gth::Vector{S}) where {S}
     o12_tables!(wk, (th[3], th[4], th[3] + th[4]), eta, gp,
-        (maximum(q -> q.hi, un.d), maximum(q -> q.lo, un.d), last(un.w).m))
-    val, g1, g3, ge = o12_pairs(un.d, wk, 1, 2, wantg)
+        (maximum(q -> q.hi, un.d), maximum(q -> q.lo, un.d), last(un.w).m), (rho[1], rho[1]^2, rho[2]))
+    val, g1, g3, ge = o12_pairs(un.d, wk, 1, 2, rho[1] == 1 ? ho_value(2 * th[3] + th[4]) : Inf, wantg)
     gm = zero(S)
     nt = 0
     for v in un.w
@@ -284,12 +334,15 @@ end
     return nothing
 end
 
-function o12_two_gp!(wk::HOWork12{S}, un::HOUnit, th::Vector{S}, eta::S, wantg::Bool, gth::Vector{S}) where {S}
+function o12_two_gp!(wk::HOWork12{S}, un::HOUnit, th::Vector{S}, eta::S, rho::NTuple{2, Float64}, wantg::Bool,
+        gth::Vector{S}) where {S}
     LAM, ZET, B1, B2, B3, M1, M3 = 1, 2, 3, 4, 5, 6, 7
     w = un.w
     C, N, R = last(w).c, maximum(v -> v.a, w), maximum(v -> v.m, w)
     n = (N, R, min(R, N), C, min(C, R), maximum(v -> v.hi, un.d), maximum(v -> v.lo, un.d))
-    o12_tables!(wk, (th[5], th[3], th[7], th[6], th[8], th[5] + th[6], th[7] + th[8]), eta, true, n)
+    s1, s2 = rho[1], rho[1]^2
+    o12_tables!(wk, (th[5], th[3], th[7], th[6], th[8], th[5] + th[6], th[7] + th[8]), eta, true, n,
+        (s1, s1, s2, s2, s1 * s2, rho[2], rho[2]^2))
     P, x, zr, bz = wk.p, wk.big, wk.zr, wk.bz
     lo, hi = wk.lo, wk.hi                       # V_k[B] is needed for lo[k] <= B <= hi[k]
     for k in 1:(N + 1)
@@ -328,6 +381,7 @@ function o12_two_gp!(wk::HOWork12{S}, un::HOUnit, th::Vector{S}, eta::S, wantg::
     end
     val = zero(S)
     nt = 0
+    rates = s1 == 1 ? ho_value(2 * (th[5] + th[7]) + th[3] + th[6] + th[8]) : Inf
     i = 1
     while i <= length(w)                        # the windows with the same c share U_A
         c = w[i].c
@@ -352,6 +406,13 @@ function o12_two_gp!(wk::HOWork12{S}, un::HOUnit, th::Vector{S}, eta::S, wantg::
                 end
                 P3 += s
             end
+            lP = ho_value(log(P3))
+            if !o12_in_range(lP, rates) && ho_value(P3) != 0 &&
+               !o12_in_range(lP, o12_log_max(P, LAM, c) + o12_log_max(P, LAM, v.a) + o12_log_max(P, B1, q) +
+                                 o12_log_max(P, B1, min(v.a, v.m)) + o12_log_max(P, B2, c) + o12_log_max(P, B3, q) +
+                                 o12_log_max(P, ZET, v.m))
+                return S(NaN), zero(S)
+            end
             val += v.n * log(P3)
             nt += v.n
             wantg || continue
@@ -374,7 +435,7 @@ function o12_two_gp!(wk::HOWork12{S}, un::HOUnit, th::Vector{S}, eta::S, wantg::
         end
         i = j
     end
-    v2, g1, g3, ge = o12_pairs(un.d, wk, M1, M3, wantg)
+    v2, g1, g3, ge = o12_pairs(un.d, wk, M1, M3, rho[2] == 1 ? ho_value(2 * (th[5] + th[6]) + th[7] + th[8]) : Inf, wantg)
     val -= v2 + nt * th[5]
     wantg || return val, zero(S)
     bar = wk.bar
@@ -424,20 +485,16 @@ end
 # exact gradient and Hessian, not through the sums. Rates in the order r = (lambda, b1, b2, b3, zeta).
 const O12_POIS_POS = (5, 7, 6, 8, 3)            # positions of r in the rates by mask
 
-function o12_pois_tab!(x::Vector{Float64}, o::Int, th::Float64, n::Int)   # x[o + k] = th^k / k!, k = 0..n; the largest
+function o12_pois_tab!(x::Vector{Float64}, o::Int, th::Float64, n::Int)   # x[o + k] = th^k / k!, k = 0..n
     x[o] = 1.0
     @inbounds for k in 1:n
         x[o + k] = x[o + k - 1] * (th / k)
     end
-    return x[o + o12_mode(th, n)]
+    return nothing
 end
-o12_mode(th::Float64, n::Int) = th < n ? floor(Int, max(th, 0.0)) : n   # th^k / k! is largest there, k = 0..n
-# Range of a sum P of products of nonnegative entries of tables whose largest entries have the product top: what is lost
-# below the range of Float64 is at most about 1e-317 top, and what leaves it above gives Inf or NaN
-o12_in_range(P::Float64, top::Float64) = P > 1e-300 * top && isfinite(P)
+o12_pois_log_max(th::Float64, n::Int) = sum(k -> log(th / k), 1:(th < n ? floor(Int, max(th, 0.0)) : n); init = 0.0)   # log of the largest of them
 
-# P3 of the window (NaN if terms can have left the range of Float64: means far above the counts); wk.g and wk.h (upper
-# triangle): its first (DER >= 1) and second (DER = 2) derivatives in r
+# P3 of the window; wk.g and wk.h (upper triangle): its first (DER >= 1) and second (DER = 2) derivatives in r
 function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Float64}) where {DER}
     c, a, m = v.c, v.a, v.m
     Q, NK, o = 2 * DER, 3 * DER + 1, O12_PAD + 1
@@ -445,8 +502,10 @@ function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Fl
     ik = 1 / kap
     u0, u1 = r[1] * ik, r[2] * ik
     pk, p2, p3, R, R2 = wk.f
-    top = o12_pois_tab!(pk, 1, kap, a) * pk[1 + o12_mode(kap, c)] * o12_pois_tab!(p2, 1, r[3], c) *
-          o12_pois_tab!(p3, 1, r[4], min(c, m)) * o12_pois_tab!(R, o, r[5], m)
+    o12_pois_tab!(pk, 1, kap, a)
+    o12_pois_tab!(p2, 1, r[3], c)
+    o12_pois_tab!(p3, 1, r[4], min(c, m))
+    o12_pois_tab!(R, o, r[5], m)
     E, S = wk.E, wk.acc
     fill!(S, 0.0)                               # columns: derivatives 1, X, W, XX, XW, WW; rows: coefficient m, m-1, m-2
     val = 0.0
@@ -493,7 +552,6 @@ function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Fl
         end
         q1, q2 = q0, q1
     end
-    o12_in_range(DER == 0 ? val : S[1, 1], top) || return NaN
     DER == 0 && return val
     g, h = wk.g, wk.h
     g[1], g[2], g[3], g[4], g[5] = S[1, 2], S[2, 2], S[1, 3], S[2, 3], S[2, 1]
@@ -506,15 +564,23 @@ function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Fl
     return S[1, 1]
 end
 
-# log-likelihood of the unit (NaN as above) with its gradient and Hessian in r
+# log-likelihood of the unit with its gradient and Hessian in r; NaN if terms can have left the range of Float64 (means far
+# above the counts)
 function o12_pois_unit!(wk::HOWork12, der::Val{DER}, un::HOUnit, r::NTuple{5, Float64}) where {DER}
     val = 0.0
     nt = 0
     G, H = zeros(5), zeros(5, 5)
     g, h = wk.g, wk.h
+    kap = r[1] + r[2]
     for v in un.w
         P = o12_pois_window!(wk, der, v, r)
-        val += v.n * log(P)
+        lP = log(P)
+        if !o12_in_range(lP, 2 * kap + r[3] + r[4] + r[5]) &&
+           !o12_in_range(lP, o12_pois_log_max(kap, v.c) + o12_pois_log_max(kap, v.a) + o12_pois_log_max(r[3], v.c) +
+                             o12_pois_log_max(r[4], min(v.c, v.m)) + o12_pois_log_max(r[5], v.m))
+            return NaN, G, H
+        end
+        val += v.n * lP
         nt += v.n
         for i in 1:(DER >= 1 ? 5 : 0)
             g[i] /= P
@@ -525,8 +591,9 @@ function o12_pois_unit!(wk::HOWork12, der::Val{DER}, un::HOUnit, r::NTuple{5, Fl
         end
     end
     A, B = wk.f[1], wk.f[3]                     # P2 and its shifts by the lags: the derivatives in m1 and m3
-    tA = o12_pois_tab!(A, 1, r[1] + r[3], maximum(q -> q.hi, un.d))
-    tB = o12_pois_tab!(B, 1, r[2] + r[4], maximum(q -> q.lo, un.d))
+    m1, m3 = r[1] + r[3], r[2] + r[4]
+    o12_pois_tab!(A, 1, m1, maximum(q -> q.hi, un.d))
+    o12_pois_tab!(B, 1, m3, maximum(q -> q.lo, un.d))
     function P2(q, i, j)
         s = 0.0
         @inbounds for k in 0:min(q.lo - i, q.hi - j)
@@ -536,8 +603,10 @@ function o12_pois_unit!(wk::HOWork12, der::Val{DER}, un::HOUnit, r::NTuple{5, Fl
     end
     for q in un.d
         D = P2(q, 0, 0)
-        o12_in_range(D, tA * tA * tB) || return NaN, G, H
-        val -= q.n * log(D)
+        lD = log(D)
+        o12_in_range(lD, 2 * m1 + m3) || o12_in_range(lD, 2 * o12_pois_log_max(m1, q.hi) + o12_pois_log_max(m3, q.lo)) ||
+            return NaN, G, H
+        val -= q.n * lD
         DER == 0 && continue
         d1, d3 = (P2(q, 1, 0) + P2(q, 0, 1)) / D, P2(q, 1, 1) / D
         for i in 1:4
@@ -580,13 +649,22 @@ end
 # derivatives with respect to th. Returns the value and the derivative with respect to eta
 function o12_loglik!(wk::HOWork12{S}, p::Int, gp::Bool, un::HOUnit, th::Vector{S}, eta::S, wantg::Bool,
         gth::Vector{S}) where {S}
-    p == 1 && return o12_one!(wk, un, th, eta, gp, wantg, gth)
     # the Poisson kernel divides by (th_4 + th_6)^2, which can be 0 at the unit root of the scaled rates
-    if !gp && ho_value(th[5] + th[7]) > 1.0e-150
-        val = o12_two_pois!(wk, un, th, wantg, gth)
-        isnan(ho_value(val)) || return val, zero(S)
+    if p == 2 && !gp && ho_value(th[5] + th[7]) > 1.0e-150
+        v = o12_two_pois!(wk, un, th, wantg, gth)
+        isnan(ho_value(v)) || return v, zero(S)
     end
-    return o12_two_gp!(wk, un, th, eta, wantg, gth)
+    run(rho) = p == 1 ? o12_one!(wk, un, th, eta, gp, rho, wantg, gth) : o12_two_gp!(wk, un, th, eta, rho, wantg, gth)
+    val, geta = run((1.0, 1.0))
+    isfinite(ho_value(val)) && return val, geta
+    y, r = Float64(max(un.top, 1)), map(ho_value, th)
+    rho = p == 1 ? (o12_scale(r[3], r[4], 0.0, y), o12_scale(r[3] + r[4], 0.0, 0.0, y)) :
+          (o12_scale(r[5], r[6] + r[7], r[8], y), o12_scale(r[5] + r[6], r[7] + r[8], 0.0, y))
+    if rho != (1.0, 1.0)
+        val, geta = run(rho)
+        val -= un.sn * log(rho[1]) - un.sd * log(rho[2])
+    end
+    return ho_value(val) < Inf ? val : S(NaN), geta           # (Inf: a denominator of 0, out of range)
 end
 
 # ------------------------------------------------------------------ order 2: law of the carried-over part

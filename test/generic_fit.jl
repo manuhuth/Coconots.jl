@@ -288,6 +288,44 @@ same_face(A1, A2) = size(A1, 1) == 0 || size(A2, 1) == 0 ? size(A1, 1) == size(A
         y3 = [4, 4, 4, 4, 3, 4, 3, 4, 4, 3, 5, 5, 3, 5, 4, 4, 5, 4, 4, 4, 5, 5, 4, 4, 5, 4, 5, 6, 4, 7, 4, 6, 4, 5, 5, 5, 6, 7, 6, 5,
             5, 5, 7, 6, 10, 6, 7, 7, 5, 8]
         @test fit_v("Poisson", 2, y3) > -70.8389
+        # orders 1 and 2, series that grow steadily or repeat: the run from the centre finds the best maximum (the last two
+        # end certified at -21.10 and -218.82 without it)
+        @test fit_v("GP", 2, repeat(0:9; inner = 5)) > -24.07
+        @test fit_v("Poisson", 2, repeat(0:7; inner = 3)) > -14.87
+        @test fit_v("Poisson", 2, vcat(repeat(0:4; inner = 5), fill(5, 4), 6)) > -15.25
+        @test fit_v("GP", 1, repeat([2, 3, 2, 3, 3], 30)) > -193.59
+        # large counts whose mean is far above them next to the unit root
+        @test fit_v("GP", 1, cumsum(repeat([1, 2, 0, 3, 1, 2, 2, 1, 3, 1], 10))) > -140.2980
+        # small rates next to the unit root; runs of the Newton method that end above their start or stop with an error
+        t = 1:25
+        y4 = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 7, 7, 8, 8]
+        @test fit_v("GP", 2, y4, hcat(ones(25), t ./ 25, cos.(2pi / 7 .* t))) > -17.20
+        y5 = [123, 122, 125, 122, 127, 125, 129, 127, 128, 126, 127, 132, 121, 129, 129, 126, 125, 122, 117, 120, 119, 116, 113,
+            113, 113]
+        @test fit_v("GP", 2, y5, hcat(ones(25), t .> 12.5)) > -53.3
+        y6 = [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6,
+            6, 7, 6, 7, 7, 7, 7, 8, 8, 8, 8]
+        @test fit_v("Poisson", 2, y6, hcat(ones(50), 1:50 .> 25), "identity") > -25.30
+        # order 4 without a certificate: the run is repeated with L-BFGS-B (else -4.27)
+        @test fit_v("GP", 4, [0, 1, 1, 0, 4, 2, 1, 3, 3, 4], hcat(ones(10), s(10)), "softplus") > -4.01
+    end
+
+    @testset "next to the unit root the estimate keeps the bound of sum(alpha)" begin
+        y = [2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 5, 6, 6, 7, 7]
+        f = cocoReg("Poisson", 2, y)
+        @test 1 - sum(f["parameter"][2:4]) >= 1e-8 * (1 - 1e-6)
+        @test -13 * compute_scores(f)["logarithmic_score"] ≈ f["log_likelihood"] rtol = 1e-6
+    end
+
+    @testset "the fit does not go on after an interrupt" begin
+        # (errors of a run are caught, so that the others can go on)
+        @test_throws InterruptException try
+            throw(InterruptException())
+        catch err
+            Coconots.ho_caught(err)
+        end
+        @test Coconots.ho_interrupted(CompositeException([ErrorException("a"), InterruptException()]))
+        @test !Coconots.ho_interrupted(CompositeException([ErrorException("a")]))
     end
 
     @testset "orders 3 and 4: nearly deterministic series" begin

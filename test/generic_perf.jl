@@ -122,6 +122,65 @@ include("fixtures/generic_fixtures.jl")
         end
     end
 
+    @testset "orders 1 and 2: means far above the counts, rates close to 0" begin
+        # the tables are scaled there; against direct sums in high precision, by the rates th of the sets (bit masks)
+        pk(k, th, eta) = k == 0 ? big(1.0) : th * (th + k * eta)^(k - 1) * exp(-k * eta) / factorial(big(k))
+        r(th, n) = iszero(th) ? (0:0) : (0:n)
+        function nll(w, th, eta)
+            if length(w) == 2
+                num = sum(pk(w[1] - z, th[1], eta) * pk(w[2] - z, th[2], eta) * pk(z, th[3], eta) for z in r(th[3], minimum(w)))
+                return Float64(th[2] + log(pk(w[1], th[1] + th[3], eta)) - log(num))
+            end
+            num = sum(pk(w[1] - z3 - z5 - z7, th[1], eta) * pk(w[2] - z3 - z6 - z7, th[2], eta) * pk(z3, th[3], eta) *
+                      pk(w[3] - z5 - z6 - z7, th[4], eta) * pk(z5, th[5], eta) * pk(z6, th[6], eta) * pk(z7, th[7], eta)
+            for z7 in r(th[7], minimum(w)) for z6 in r(th[6], min(w[2], w[3]) - z7)
+            for z5 in r(th[5], min(w[1], w[3] - z6) - z7) for z3 in r(th[3], min(w[1] - z5, w[2] - z6) - z7))
+            den = sum(pk(w[1] - s, th[1] + th[5], eta) * pk(w[2] - s, th[2] + th[6], eta) * pk(s, th[3] + th[7], eta)
+            for s in 0:min(w[1], w[2]))
+            return Float64(th[4] + log(den) - log(num))
+        end
+        far = 1 - 1e-5   # mean 1e5 at the innovation rate 1
+        for (w, a, b) in (([100, 97], [far], 0.0), ([100, 97, 99], [0.0, 0.0, far], 0.0), ([9, 4], [0.6], -140.0),
+                ([5, 4, 6], [0.3, 0.1, 0.25], -140.0)), gp in (b < 0 ? (false,) : (false, true))
+
+            p = length(w) - 1
+            pr = Coconots.HOProblem(w, p)
+            f(q, grad = :none) = Coconots.ho_eval(pr, q, gp; xreg = ones(p + 1, 1), nthreads = 1, grad = grad)
+            q = gp ? vcat(a, 0.3, b) : vcat(a, b)
+            e = f(q, :hessian)
+            @test e.value ≈ nll(w, big.(exp(b) .* Coconots.ho_rates(a, p)[2:end]), gp ? 0.3 : 0.0) rtol = 1e-10
+            @test f(q).value ≈ e.value rtol = 1e-13
+            for i in (length(a) + 1):length(q)   # derivatives in eta and in the logarithm of the innovation rate
+                h = [j == i ? 1e-4 : 0.0 for j in eachindex(q)]
+                @test e.gradient[i] ≈ (f(q + h).value - f(q - h).value) / 2e-4 rtol = 1e-6 atol = 1e-8
+                @test e.hessian[i, :] ≈ (f(q + h, :gradient).gradient - f(q - h, :gradient).gradient) ./ 2e-4 rtol = 1e-6 atol = 1e-8
+            end
+        end
+        # what cannot be evaluated is not a likelihood above that of every parameter
+        for b in (-700.0, -600.0, -300.0, 300.0, 800.0), gp in (false, true), w in ([3, 2], [10, 0], [3, 1, 2])
+            p = length(w) - 1
+            v = Coconots.ho_eval(Coconots.HOProblem(w, p), vcat(fill(0.5 / (2^p - 1), 2^p - 1), gp ? [0.1] : Float64[], b), gp;
+                xreg = ones(p + 1, 1), link = "softplus", grad = :none).value
+            @test isnan(v) || v >= 0
+        end
+        # the box reaches beyond 1 - sum(alpha) = 1e-8, the bound of the estimates
+        box(d) = Coconots.ho_eval(Coconots.HOProblem([2, 3, 2], 1), [1.0, 1 - d], false; box = true, grad = :none).value
+        @test isfinite(box(1e-7)) && !isfinite(box(1e-9))
+        # softplus is exp(x) far below 0; relu with a code for missing values in one row, which does not make others equal
+        ev(y, q, p; kw...) = Coconots.ho_eval(Coconots.HOProblem(y, p), q, false; nthreads = 1, kw...)
+        e, g = (ev([2, 1, 0, 1], [0.4, -50.0], 1; xreg = ones(4, 1), link = l) for l in ("softplus", "log"))
+        @test e.value ≈ g.value rtol = 1e-13
+        @test e.gradient ≈ g.gradient rtol = 1e-13
+        for p in 1:2
+            code(c) = ev(repeat([2, 3, 1, 4, 2, 0, 3, 5], 5), vcat(fill(0.1, 2^p - 1), 1, 0.8), p;
+                xreg = hcat(ones(40), [t == 20 ? c : t / 40 for t in 1:40]), link = "relu").value
+            @test code(-1e12) ≈ code(-1e3) rtol = 1e-13
+        end
+        # small component rates next to the unit root count (value by exact fractions), negative ones do not
+        @test ev([4, 4, 4, 5, 5, 5, 6, 6, 6], [5e-8, 5e-13, 0.0, 1 - 1e-8 - 5e-13], 2).value ≈ 53.427462 rtol = 1e-7
+        @test !isfinite(ev([1, 2, 3, 2], [3.0, 1.2], 1).value)
+    end
+
     @testset "layout cells equal the dense table" begin
         Random.seed!(3)
         win = rand(0:6, 40, 4)

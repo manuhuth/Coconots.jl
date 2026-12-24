@@ -75,18 +75,26 @@ end
     ho_unit_rates(blk, p, coord)
 
 Unit rates of the likelihood from its coordinates coord: :nat the coefficients, :mean the coefficients with the stationary
-mean in place of lambda (ho_rates), :box the fractions u_T (ho_rates_flow). Rates that are 0 in exact arithmetic come out of
-the differences of ho_rates as +-1e-17, and the ratio of a window and a lag probability that are both 0 as any number:
-rates below 1e-12 times the stationary mean (the tolerance of ho_check_par) count as 0. Only their values, the derivatives
-are those of the face.
+mean in place of lambda (ho_rates), :box the fractions u_T (ho_rates_flow). The box reaches beyond the bound
+1 - sum(alpha) >= 1e-8 of all estimates: no value there (NaN).
+
+Rates that are 0 in exact arithmetic come out of the differences of ho_rates as +-1e-17, and the ratio of a window and a lag
+probability that are both 0 as any number: rates below 1e-14 times the stationary mean count as 0 (in complete fits the
+rounding errors are below that, up to a few at orders 3 and 4), also negative ones down to -1e-8 times it (steps of the
+optimiser leave the bounds by up to 1e-9). Only their values, the derivatives are those of the face. The innovation rate (the
+masks 1 and 2^p) is not 0 next to the unit root, however small it is against the mean.
 """
 function ho_unit_rates(blk::AbstractVector{S}, p::Int, coord::Symbol) where {S <: Real}
-    coord === :box && return ho_rates_flow(blk, p)
-    c = ho_rates(blk, p; mean = coord === :mean)
-    mu = sum(ho_value, @view c[((1 << p) + 1):end])
-    for i in eachindex(c)
-        v = ho_value(c[i])
-        v < 1e-12 * mu && (c[i] -= v)
+    top = 1 << p
+    c = coord === :box ? ho_rates_flow(blk, p) : ho_rates(blk, p; mean = coord === :mean)
+    mu = sum(ho_value, @view c[(top + 1):end])
+    if coord === :box
+        mu > 1.000001e8 && (c[top + 1] = S(NaN))
+        return c
+    end
+    for m in 2:(2 * top - 1)
+        v = ho_value(c[m + 1])
+        m != top && -1e-8 * mu < v < 1e-14 * mu && (c[m + 1] -= v)
     end
     return c
 end
@@ -183,6 +191,6 @@ function ho_link(link::AbstractString)
     link == "log" && return exp
     link == "identity" && return x -> x
     link == "relu" && return x -> x > 0 ? x : oftype(x, 1e-10)
-    link == "softplus" && return x -> x > 0 ? x + log(1 + exp(-x)) : log(1 + exp(x))
+    link == "softplus" && return softplus
     throw(ArgumentError("Unknown link function: $link"))
 end

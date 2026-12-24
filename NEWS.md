@@ -15,9 +15,10 @@
   through the table and every column of the Hessian two passes with dual numbers.
 - Orders 3 and 4: the fit uses Newton's method from the start values instead of L-BFGS-B followed by Newton's method, in the
   coordinates of the stationary mean where they exist (new: also for the log link with a constant among the covariates).
-  A run that ends without a certificate is repeated with L-BFGS-B. Every fit with moderate counts makes two more runs, from
-  the centre of the parameter space and from a start next to the unit root (before: only the latter, and only if the
-  autoregressive coefficients summed to 0.75 or more); the best end point is kept, so estimates can change.
+  A run that ends without a certificate is repeated with L-BFGS-B. Every fit with moderate counts and without
+  `starting_values` makes two more runs, from the centre of the parameter space and from a start next to the unit root
+  (before: only the latter, and only if the autoregressive coefficients summed to 0.75 or more); the best end point is kept,
+  so estimates can change.
 - Nearly deterministic series could end the fit with an error (component rates slightly negative by rounding, or an
   innovation rate that is not positive at some time point). The end point of every run is now moved to an admissible
   estimate, a run that has none is dropped, and the fit stops only if no run is left. With the identity link the constraint
@@ -31,7 +32,15 @@
 - Component rates that are 0 in exact arithmetic but came out as about 1e-17 are treated as 0 in the likelihood. Windows that
   are impossible there had an arbitrary probability before.
 - Orders 1 and 2: the run from a persistent start is finished in any case (before: dropped if its first stage ended above the
-  value of the fit), so that the R package and this one find the same maximum more often.
+  value of the fit), so that the R package and this one find the same maximum more often. One more run starts from the centre
+  of the parameter space if the first one ends without a certificate, with a coefficient of 0 or with coefficients that sum to
+  0.75 or more: series that grow steadily or repeat a pattern often have several local maxima there.
+- A run of the Newton method that ends below the likelihood of its start is not taken.
+- Orders 1 and 2: the sums of the likelihood are evaluated with scaled tables if they leave the range of double precision
+  (means far above the counts next to the unit root, innovation rates close to 0). Fits of steadily growing series with large
+  counts no longer stop there.
+- Softplus link of the generic model: `log(1 + exp(x))` is evaluated with `log1p`; it was 0 for `x` below about -36.7.
+- An interrupt (Ctrl-C) ends the generic fit; before, it could be taken for the failure of one run.
 
 ## 0.3.0
 

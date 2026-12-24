@@ -12,6 +12,10 @@ using LBFGSB: lbfgsb
 const HO_LMM = 20
 # rethrow the exceptions that the fit otherwise treats as a failed run (for debugging and tests)
 const HO_FIT_RETHROW = Ref(false)
+# for the catch blocks of the fit, which go on after an error: an interrupt (Ctrl-C) ends the fit
+ho_caught(err) = (HO_FIT_RETHROW[] || ho_interrupted(err)) && rethrow()
+ho_interrupted(err) = err isa InterruptException || (err isa CompositeException && any(ho_interrupted, err.exceptions)) ||
+                      (err isa TaskFailedException && ho_interrupted(err.task.result))
 
 # ---------------------------------------------------------------------------------------------------------
 # box coordinates
@@ -277,8 +281,8 @@ end
     ho_fit_eval(spec, q, kind, level)
 
 Value (level 0), value and gradient (1) or value, gradient and Hessian (2) of the negative log-likelihood as a
-HOEval, by ho_eval. The Hessian in the box coordinates (:box) follows by the chain rule through the box-to-natural map; their
-value and gradient do not use the coefficients, from which rates near 0 cannot be recovered. Value infinite: zero gradient.
+HOEval, by ho_eval. In the box coordinates (:box) levels 0 and 1 do not use the coefficients, from which rates near 0 cannot
+be recovered; level 2 (tests only) follows by the chain rule through the box-to-natural map. Value infinite: zero gradient.
 """
 function ho_fit_eval(sp::HOFitSpec, q::AbstractVector{<:Real}, kind::Symbol, level::Int)
     qq = Vector{Float64}(q)

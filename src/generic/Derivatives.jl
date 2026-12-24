@@ -335,7 +335,7 @@ end
 
 b_k = exp(-k eta) (k eta)^(k-1) / k!, k = 1..K, the derivative of the scaled component probability of the count k in its
 rate at rate 0 (Poisson, eta = 0: 1, 0, 0, ...), with its derivatives b1, b2 in eta, and the weights w_k = k b_k of
-the recursion. Written in powers of e eta, so that eta = 0 is not special and no factor is far larger or smaller than b_k.
+the recursion. Written in powers of e eta: eta = 0 is not special, and a power underflows only if b_k does.
 """
 struct HOWeights
     w::Vector{Float64}
