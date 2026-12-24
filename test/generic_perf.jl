@@ -42,7 +42,7 @@ include("fixtures/generic_fixtures.jl")
         y = [2, 1, 3, 0, 1, 2, 2, 1, 0, 3, 1, 1]
         X = hcat(ones(12), sin.(1:12))
         for p in 3:4, gp in (false, true), cov in (false, true)
-            alpha = collect(1.0:(2^p - 1)) ./ 4^p
+            alpha = Coconots.ho_box_to_nat(collect(range(0.2, 0.7; length = 2^p - 1)), p, false, true)
             q = vcat(cov ? Float64[] : [1.3], alpha, gp ? [0.2] : Float64[], cov ? [0.3, 0.2] : Float64[])
             kw = (xreg = cov ? X : nothing, mean = true)
             prob = Coconots.HOProblem(y, p)
@@ -62,6 +62,63 @@ include("fixtures/generic_fixtures.jl")
             @test wt.b ≈ b(eta) rtol = 1e-13
             @test wt.b1 ≈ db(eta) atol = 1e-12
             @test wt.b2 ≈ (eta == 0 ? (db(1e-7) .- db(0.0)) ./ 1e-7 : ForwardDiff.derivative(db, eta)) atol = eta == 0 ? 1e-5 : 1e-10
+        end
+    end
+
+    @testset "weights for large counts and a small eta" begin
+        # b_k = (k eta)^(k-1) exp(-k eta) / k! and its derivatives in eta; the powers of eta alone leave the range
+        for eta in (0.001, 0.01, 0.3)
+            wt = Coconots.HOWeights(eta, 170)
+            e = big(eta)
+            b(k, j) = big(k)^(k - 1) / factorial(big(k)) * prod(big(k - 1 - i) for i in 0:(j - 1); init = big(1)) *
+                      e^(k - 1 - j)   # j-th derivative of (k eta)^(k-1) / k!
+            for k in 1:170
+                x = exp(-k * e)
+                @test wt.b[k] ≈ Float64(b(k, 0) * x) rtol = 1e-12 atol = 1e-300
+                @test wt.b1[k] ≈ Float64((b(k, 1) - k * b(k, 0)) * x) rtol = 1e-11 atol = 1e-300
+                @test wt.b2[k] ≈ Float64((b(k, 2) - 2k * b(k, 1) + k^2 * b(k, 0)) * x) rtol = 1e-10 atol = 1e-300
+            end
+        end
+    end
+
+    @testset "ends of the range" begin
+        ev(y, q, p, gp; kw...) = Coconots.ho_eval(Coconots.HOProblem(y, p), q, gp; nthreads = 1, kw...)
+        # order 2: the Poisson kernel agrees with the Generalized Poisson one at eta = 0 for means far above the counts
+        rng = MersenneTwister(8)
+        worst, nf = 0.0, 0
+        for _ in 1:400
+            u = [rand(rng) < 0.5 ? 1 - 10^(-0.3 - 4.7 * rand(rng)) : rand(rng) for _ in 1:3]
+            lambda = 10^(2 * rand(rng) - 1)
+            y = shuffle(rng, [rand(rng, 0:10), rand(rng, vcat(0:10, 40:170)), rand(rng, 20:170)])
+            kw = (xreg = ones(3, 1), link = "identity", box = true)
+            G = ev(y, vcat(u, 0.0, lambda), 2, true; kw...).value
+            isfinite(G) || continue
+            nf += 1
+            worst = max(worst, abs(ev(y, vcat(u, lambda), 2, false; kw...).value - G))   # (NaN fails too)
+        end
+        @test nf > 200
+        @test worst < 1e-9
+        # a count of 170 after zeros is the innovation
+        l, eta = 1e-8, 0.01
+        for p in 3:4
+            v = ev(vcat(zeros(Int, p), 170), vcat(l, fill(0.05, 2^p - 1), eta), p, true).value
+            @test v ≈ -(log(l) + 169 * log(l + 170 * eta) - l - 170 * eta - Coconots.logfactorial(170)) rtol = 1e-12
+        end
+        # covariates of the first p time points, which the likelihood does not use, have no influence
+        x = sin.(1:60)
+        y = [2, 3, 1, 4, 2, 2, 0, 1, 3, 5, 2, 1]
+        for p in 1:2
+            f(first) = ev(repeat(y, 5), vcat(fill(0.05, 2^p - 1), 0.8, 0.5), p, false; xreg = hcat(ones(60), vcat(first, x[2:end])))
+            @test f(1e12).value ≈ f(0.0).value rtol = 1e-13
+            @test f(1e12).gradient ≈ f(0.0).gradient rtol = 1e-12
+        end
+        # the rate of the set {t-1} alone is 0 by exact fractions, and 2e-16 from the differences of the coefficients: a
+        # window that is impossible has no positive probability
+        a = [3 // 10, 0, 3 // 20, 3 // 10, 0, 1 // 10, 0]
+        @test Coconots.ho_rates(a, 3)[5] == 0 != Coconots.ho_rates(Float64.(a), 3)[5]
+        y = [3, 3, 3, 3, 2, 2, 2, 2, 3, 3, 3, 1, 1, 1, 4, 4, 2, 2, 2]
+        for grad in (:none, :hessian)
+            @test ev(y, vcat(1.0, Float64.(a)), 3, false; grad = grad).value == Inf
         end
     end
 

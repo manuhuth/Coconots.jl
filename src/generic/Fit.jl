@@ -277,17 +277,16 @@ end
     ho_fit_eval(spec, q, kind, level)
 
 Value (level 0), value and gradient (1) or value, gradient and Hessian (2) of the negative log-likelihood as a
-HOEval, by ho_eval in the natural (:nat) and mean (:mean) coordinates. In the box
-coordinates (:box) the derivatives follow by the chain rule through the box-to-natural map, as eval_b in the R
-fit. Value infinite: zero gradient.
+HOEval, by ho_eval. The Hessian in the box coordinates (:box) follows by the chain rule through the box-to-natural map; their
+value and gradient do not use the coefficients, from which rates near 0 cannot be recovered. Value infinite: zero gradient.
 """
 function ho_fit_eval(sp::HOFitSpec, q::AbstractVector{<:Real}, kind::Symbol, level::Int)
     qq = Vector{Float64}(q)
     cov = sp.X !== nothing
     kw = (xreg = sp.X, link = sp.link, mean = kind === :mean, nthreads = sp.threads)
     grad = level == 0 ? :none : level == 1 ? :gradient : :hessian
-    if kind !== :box
-        r = ho_eval(sp.eng, qq, sp.gp; kw..., grad = grad)
+    if kind !== :box || level < 2
+        r = ho_eval(sp.eng, qq, sp.gp; kw..., box = kind === :box, grad = grad)
         v = Float64(r.value)
         g = r.gradient === nothing ? nothing : (isfinite(v) ? Vector{Float64}(r.gradient) : zeros(length(qq)))
         H = r.hessian === nothing ? nothing : Matrix{Float64}(r.hessian)
@@ -297,12 +296,10 @@ function ho_fit_eval(sp::HOFitSpec, q::AbstractVector{<:Real}, kind::Symbol, lev
     nat = Vector{Float64}(tonat(qq))
     r = ho_eval(sp.eng, nat, sp.gp; kw..., grad = grad)
     v = Float64(r.value)
-    level == 0 && return HOEval(v, nothing, nothing)
-    isfinite(v) || return HOEval(v, zeros(length(qq)), level == 2 ? fill(NaN, length(qq), length(qq)) : nothing)
+    isfinite(v) || return HOEval(v, zeros(length(qq)), fill(NaN, length(qq), length(qq)))
     J = ForwardDiff.jacobian(tonat, qq)
     gn = r.gradient::Vector{Float64}
     g = J' * gn
-    level == 1 && return HOEval(v, g, nothing)
     n = length(qq)
     D = reshape(ForwardDiff.jacobian(z -> vec(ForwardDiff.jacobian(tonat, z)), qq), n, n, n)   # d^2 nat_k / dz_i dz_j
     H = J' * (r.hessian::Matrix{Float64}) * J

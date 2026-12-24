@@ -37,9 +37,9 @@ end
 
 function ho_units(prob::HOProblem, xreg::Union{Nothing, Matrix{Float64}})
     p, win = prob.p, prob.win
-    # rows equal up to rounding (2^-36 of the largest entry of the column): sin(2 pi t / 12) at t = 1, 13, ... differs in
-    # the last bits
-    top = xreg === nothing ? Float64[] : max.(vec(maximum(abs, xreg; dims = 1)), floatmin())
+    # rows equal up to rounding (2^-36 of the largest entry of the column in the rows used): sin(2 pi t / 12) at
+    # t = 1, 13, ... differs in the last bits
+    top = xreg === nothing ? Float64[] : max.(vec(maximum(abs, @view(xreg[p .+ axes(win, 1), :]); dims = 1)), floatmin())
     seen = Dict{Vector{Float64}, Int}()
     members = Vector{Int}[]
     for i in axes(win, 1)
@@ -424,15 +424,20 @@ end
 # exact gradient and Hessian, not through the sums. Rates in the order r = (lambda, b1, b2, b3, zeta).
 const O12_POIS_POS = (5, 7, 6, 8, 3)            # positions of r in the rates by mask
 
-function o12_pois_tab!(x::Vector{Float64}, o::Int, th::Float64, n::Int)   # x[o + k] = th^k / k!, k = 0..n
+function o12_pois_tab!(x::Vector{Float64}, o::Int, th::Float64, n::Int)   # x[o + k] = th^k / k!, k = 0..n; the largest
     x[o] = 1.0
     @inbounds for k in 1:n
         x[o + k] = x[o + k - 1] * (th / k)
     end
-    return nothing
+    return x[o + o12_mode(th, n)]
 end
+o12_mode(th::Float64, n::Int) = th < n ? floor(Int, max(th, 0.0)) : n   # th^k / k! is largest there, k = 0..n
+# Range of a sum P of products of nonnegative entries of tables whose largest entries have the product top: what is lost
+# below the range of Float64 is at most about 1e-317 top, and what leaves it above gives Inf or NaN
+o12_in_range(P::Float64, top::Float64) = P > 1e-300 * top && isfinite(P)
 
-# P3 of the window; wk.g and wk.h (upper triangle): its first (DER >= 1) and second (DER = 2) derivatives in r
+# P3 of the window (NaN if terms can have left the range of Float64: means far above the counts); wk.g and wk.h (upper
+# triangle): its first (DER >= 1) and second (DER = 2) derivatives in r
 function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Float64}) where {DER}
     c, a, m = v.c, v.a, v.m
     Q, NK, o = 2 * DER, 3 * DER + 1, O12_PAD + 1
@@ -440,10 +445,8 @@ function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Fl
     ik = 1 / kap
     u0, u1 = r[1] * ik, r[2] * ik
     pk, p2, p3, R, R2 = wk.f
-    o12_pois_tab!(pk, 1, kap, a)
-    o12_pois_tab!(p2, 1, r[3], c)
-    o12_pois_tab!(p3, 1, r[4], min(c, m))
-    o12_pois_tab!(R, o, r[5], m)
+    top = o12_pois_tab!(pk, 1, kap, a) * pk[1 + o12_mode(kap, c)] * o12_pois_tab!(p2, 1, r[3], c) *
+          o12_pois_tab!(p3, 1, r[4], min(c, m)) * o12_pois_tab!(R, o, r[5], m)
     E, S = wk.E, wk.acc
     fill!(S, 0.0)                               # columns: derivatives 1, X, W, XX, XW, WW; rows: coefficient m, m-1, m-2
     val = 0.0
@@ -490,6 +493,7 @@ function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Fl
         end
         q1, q2 = q0, q1
     end
+    o12_in_range(DER == 0 ? val : S[1, 1], top) || return NaN
     DER == 0 && return val
     g, h = wk.g, wk.h
     g[1], g[2], g[3], g[4], g[5] = S[1, 2], S[2, 2], S[1, 3], S[2, 3], S[2, 1]
@@ -502,7 +506,7 @@ function o12_pois_window!(wk::HOWork12, ::Val{DER}, v::HOWindow, r::NTuple{5, Fl
     return S[1, 1]
 end
 
-# log-likelihood of the unit with its gradient and Hessian in r
+# log-likelihood of the unit (NaN as above) with its gradient and Hessian in r
 function o12_pois_unit!(wk::HOWork12, der::Val{DER}, un::HOUnit, r::NTuple{5, Float64}) where {DER}
     val = 0.0
     nt = 0
@@ -521,8 +525,8 @@ function o12_pois_unit!(wk::HOWork12, der::Val{DER}, un::HOUnit, r::NTuple{5, Fl
         end
     end
     A, B = wk.f[1], wk.f[3]                     # P2 and its shifts by the lags: the derivatives in m1 and m3
-    o12_pois_tab!(A, 1, r[1] + r[3], maximum(q -> q.hi, un.d))
-    o12_pois_tab!(B, 1, r[2] + r[4], maximum(q -> q.lo, un.d))
+    tA = o12_pois_tab!(A, 1, r[1] + r[3], maximum(q -> q.hi, un.d))
+    tB = o12_pois_tab!(B, 1, r[2] + r[4], maximum(q -> q.lo, un.d))
     function P2(q, i, j)
         s = 0.0
         @inbounds for k in 0:min(q.lo - i, q.hi - j)
@@ -532,6 +536,7 @@ function o12_pois_unit!(wk::HOWork12, der::Val{DER}, un::HOUnit, r::NTuple{5, Fl
     end
     for q in un.d
         D = P2(q, 0, 0)
+        o12_in_range(D, tA * tA * tB) || return NaN, G, H
         val -= q.n * log(D)
         DER == 0 && continue
         d1, d3 = (P2(q, 1, 0) + P2(q, 0, 1)) / D, P2(q, 1, 1) / D
@@ -577,8 +582,11 @@ function o12_loglik!(wk::HOWork12{S}, p::Int, gp::Bool, un::HOUnit, th::Vector{S
         gth::Vector{S}) where {S}
     p == 1 && return o12_one!(wk, un, th, eta, gp, wantg, gth)
     # the Poisson kernel divides by (th_4 + th_6)^2, which can be 0 at the unit root of the scaled rates
-    (gp || !(ho_value(th[5] + th[7]) > 1.0e-150)) && return o12_two_gp!(wk, un, th, eta, wantg, gth)
-    return o12_two_pois!(wk, un, th, wantg, gth), zero(S)
+    if !gp && ho_value(th[5] + th[7]) > 1.0e-150
+        val = o12_two_pois!(wk, un, th, wantg, gth)
+        isnan(ho_value(val)) || return val, zero(S)
+    end
+    return o12_two_gp!(wk, un, th, eta, wantg, gth)
 end
 
 # ------------------------------------------------------------------ order 2: law of the carried-over part

@@ -71,6 +71,26 @@ function ho_rates(alpha::AbstractVector{S}, p::Int; mean::Bool = false) where {S
     return c
 end
 
+"""
+    ho_unit_rates(blk, p, coord)
+
+Unit rates of the likelihood from its coordinates coord: :nat the coefficients, :mean the coefficients with the stationary
+mean in place of lambda (ho_rates), :box the fractions u_T (ho_rates_flow). Rates that are 0 in exact arithmetic come out of
+the differences of ho_rates as +-1e-17, and the ratio of a window and a lag probability that are both 0 as any number:
+rates below 1e-12 times the stationary mean (the tolerance of ho_check_par) count as 0. Only their values, the derivatives
+are those of the face.
+"""
+function ho_unit_rates(blk::AbstractVector{S}, p::Int, coord::Symbol) where {S <: Real}
+    coord === :box && return ho_rates_flow(blk, p)
+    c = ho_rates(blk, p; mean = coord === :mean)
+    mu = sum(ho_value, @view c[((1 << p) + 1):end])
+    for i in eachindex(c)
+        v = ho_value(c[i])
+        v < 1e-12 * mu && (c[i] -= v)
+    end
+    return c
+end
+
 # rates for the density and the simulators: rounding can leave rates that are zero in exact arithmetic
 # slightly negative; they are set to zero
 ho_clamp_rates(c::AbstractVector) = max.(c, zero(eltype(c)))
