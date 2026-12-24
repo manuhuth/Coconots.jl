@@ -321,12 +321,13 @@ engine are built here, so that a fit above the limit ends in seconds.
 """
 function ho_fit_check_mem(sp::HOFitSpec)
     eng = sp.eng
+    ho_direct(sp.p, sp.gp, sp.X !== nothing) && return nothing
     Ke = sp.gp ? max(sp.prob.K, 1) : 1
     if sp.X === nothing
         ho_ensure_shared!(eng, Ke)
         L1, L0 = eng.L1, eng.L0
         ho_check_limit(ho_layout_bytes(L1) + ho_layout_bytes(L0) + 16.0 * (L1.ncells + L0.ncells) + 1e6, sp.p)
-    elseif sp.p > 1
+    else
         ho_ensure_windows!(eng, Ke)
         W1, W0 = eng.W1::HOWinSet, eng.W0::HOWinSet
         ho_check_limit(16.0 * (W1.maxcells + W0.maxcells) + ho_winset_bytes(W1) + ho_winset_bytes(W0) + 1e6, sp.p)

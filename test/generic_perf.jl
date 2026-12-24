@@ -72,7 +72,7 @@ include("fixtures/generic_fixtures.jl")
     @testset "results do not depend on the number of threads (1 vs 2)" begin
         Random.seed!(11)
         for (p, n, hi, gp, cov) in ((4, 250, 14, true, false), (3, 200, 12, true, true), (2, 200, 30, false, false),
-                                    (4, 120, 8, false, true))
+                                    (4, 120, 8, false, true), (2, 200, 30, true, true), (2, 300, 40, false, true))
             y = rand(0:hi, n)
             prob = Coconots.HOProblem(y, p)
             nU = (1 << p) - 1
@@ -87,6 +87,73 @@ include("fixtures/generic_fixtures.jl")
             @test r1.hessian == r2.hessian
             @test r1.value ≈ Coconots.ho_negloglik(prob, q, gp; xreg = xr) rtol = 1e-10
         end
+    end
+
+    # orders 1 and 2 without tables (Order12.jl) against ForwardDiff of the table recursion, also with zero rates
+    @testset "orders 1 and 2 without tables" begin
+        # y_t <= y_{t-1} + y_{t+1}: possible also with a zero rate of the component of y_t alone
+        y = [2, 5, 3, 1, 4, 7, 6, 2, 3, 3, 5, 2, 8, 9, 4, 0, 1, 1, 0, 0]
+        X = hcat(ones(20), sin.(1:20))
+        X[11:20, 2] .= X[1:10, 2]                # repeated covariate rows share their work
+        for p in 1:2, gp in (false, true), cov in (false, true), mean in (false, true)
+            alphas = p == 1 ? ([0.4], [0.0]) : ([0.3, 0.15, 0.08], [0.3, 0.1, 0.0], [0.0, 0.2, 0.1], [0.45, 0.2, 0.1])
+            for alpha in alphas, eta in (gp ? (0.2, 0.0) : (0.0,))
+                q = vcat(cov ? Float64[] : [1.3], alpha, gp ? [eta] : Float64[], cov ? [1.5, 0.2] : Float64[])
+                kw = (xreg = cov ? X : nothing, link = "identity", mean = mean)
+                prob = Coconots.HOProblem(y, p)
+                fun(q) = Coconots.ho_negloglik(prob, q, gp; kw...)
+                r = Coconots.ho_eval(prob, q, gp; kw..., grad = :hessian)
+                @test r.value ≈ fun(q) rtol = 1e-12
+                @test relerr(r.gradient, ForwardDiff.gradient(fun, q)) < 1e-10
+                @test relerr(r.hessian, ForwardDiff.hessian(fun, q)) < 1e-10
+            end
+        end
+        # seasonal rows that differ in the last bits share their work as well
+        X = hcat(ones(20), sin.(2 * pi / 4 .* (1:20)), cos.(2 * pi / 4 .* (1:20)), zeros(20))
+        for p in 1:2
+            @test length(Coconots.ho_units(Coconots.HOProblem(y, p), X)) == 4
+            @test length(Coconots.ho_units(Coconots.HOProblem(y, p), hcat(ones(20), (1:20) ./ 20))) == 20 - p
+        end
+        # unit root of the scaled rates: x_t = x_{t-2} with probability 1, the Poisson likelihood is that of the limit
+        prob = Coconots.HOProblem(repeat([1, 3], 20), 2)
+        for alpha in ([0.0, 1.0, 0.0], [0.0, 0.6, 0.4])
+            r, near = map((1.0, 1 - 1e-9)) do s
+                Coconots.ho_eval(prob, vcat(s .* alpha, 1.3, 0.4), false; xreg = hcat(ones(40), (1:40) ./ 40),
+                    link = "identity", mean = true, grad = :hessian)
+            end
+            @test abs(r.value) < 1e-12
+            @test relerr(r.gradient, near.gradient) < 1e-7
+            @test relerr(r.hessian, near.hessian) < 1e-7
+        end
+        # windows with a probability below 1e-154: finite Hessian, equal to the differences of the gradient
+        y = rand(Xoshiro(3), 8:16, 60)
+        y[[20, 40]] .= 170
+        X = hcat(ones(60), sin.(1:60))
+        for p in 1:2, gp in (false, true)
+            prob = Coconots.HOProblem(y, p)
+            q = vcat(p == 1 ? [0.4] : [0.3, 0.15, 0.08], gp ? [0.2] : Float64[], log(5), 0.1)
+            grad(q) = Coconots.ho_eval(prob, q, gp; xreg = X).gradient
+            e(i) = 1e-6 .* (eachindex(q) .== i)
+            H = reduce(hcat, [(grad(q .+ e(i)) .- grad(q .- e(i))) ./ 2e-6 for i in eachindex(q)])
+            @test Coconots.ho_eval(prob, q, gp; xreg = X, grad = :hessian).hessian ≈ H rtol = 1e-6
+        end
+    end
+
+    @testset "law of the carried-over part at order 2 equals the tables" begin
+        for alpha in ([0.3, 0.15, 0.08], [0.45, 0.2, 0.1], [0.3, 0.1, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.5]), eta in (0.0, 0.3),
+                hist in ([0, 0], [7, 0], [0, 4], [12, 30], [60, 41])
+
+            gp = eta > 0
+            th = Coconots.ho_clamp_rates(4.0 .* Coconots.ho_rates(alpha, 2))
+            K = gp ? sum(hist) + 1 : 1
+            run, den = Coconots.ho_cond_run(2, [i == 5 ? 0.0 : th[i] for i in 1:8], Coconots.ho_borel(eta, K, gp), K, hist, sum(hist))
+            g = Coconots.o12_rlaw(th, eta, hist...)
+            @test g ≈ run ./ den rtol = 1e-12
+            z = Coconots.ho_innov(th[5], eta, gp, 20)
+            @test Coconots.ho_pmf(2, th, eta, gp, hist, 20) ≈
+                  [sum(g[r + 1] * z[x - r + 1] for r in 0:min(x, sum(hist))) for x in 0:20] rtol = 1e-12
+        end
+        @test Coconots.o12_rlaw(zeros(8), 0.0, 2, 1) === nothing     # no law: the callers take the tables
     end
 
     @testset "hashed prefix index gives the dense results" begin

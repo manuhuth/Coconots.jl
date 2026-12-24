@@ -102,9 +102,7 @@ function ho_assess_group!(res, R, g, capped, p, gp, lam, unit, eta, data, lower,
     d = Float64[]
     while true
         if p > 1
-            z = ho_innov(theta[(1 << p) + 1], eta, gp, K)
-            rm = length(gr) - 1
-            d = [sum(gr[r + 1] * z[k - r + 1] for r in 0:min(k, rm)) for k in 0:K]
+            d = ho_add_innov(gr, ho_innov(theta[(1 << p) + 1], eta, gp, K), K)
         else
             d = ho_pmf(p, theta, eta, gp, hist, K)
         end

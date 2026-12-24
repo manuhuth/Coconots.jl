@@ -1,5 +1,15 @@
 # Coconots.jl news
 
+## Unreleased
+
+- Generic fit of orders 1 and 2: value, gradient and Hessian of the likelihood by direct sums instead of the tables of
+  the recursion (Generalized Poisson; Poisson with covariates), as in the R package. Time points with the same covariate
+  values up to rounding (e.g. seasonal terms with an integer period) share their work. With covariates the exact Hessian
+  needs 2^p (Poisson) or 2^p + 1 (Generalized Poisson) tangents at order p, whatever the number of covariates (all orders).
+- Order 2: scores, PIT, residuals, one-step distributions, simulation and bootstrap use a direct form of the law of the
+  carried-over part. Seeded simulations give the same series as before.
+- The Hessian is finite also for windows with a probability below about 1e-154.
+
 ## 0.3.0
 
 Unified generic order 1 to 4 interface, aligned with the R package `coconots`.
