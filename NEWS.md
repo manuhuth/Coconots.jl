@@ -5,10 +5,27 @@
 - Generic fit of orders 1 and 2: value, gradient and Hessian of the likelihood by direct sums instead of the tables of
   the recursion (Generalized Poisson; Poisson with covariates), as in the R package. Time points with the same covariate
   values up to rounding (e.g. seasonal terms with an integer period) share their work. With covariates the exact Hessian
-  needs 2^p (Poisson) or 2^p + 1 (Generalized Poisson) tangents at order p, whatever the number of covariates (all orders).
+  needs 2^p (Poisson) or 2^p + 1 (Generalized Poisson) tangents at order p, whatever the number of covariates.
 - Order 2: scores, PIT, residuals, one-step distributions, simulation and bootstrap use a direct form of the law of the
   carried-over part. Seeded simulations give the same series as before.
 - The Hessian is finite also for windows with a probability below about 1e-154.
+- Orders 3 and 4: the gradient and the exact Hessian of the likelihood are read off the table of the value (the derivative
+  of a window probability with respect to a component rate is a weighted sum of the probabilities of smaller windows, and
+  the second derivatives apply the same formula twice), as in the R package. Before, the gradient needed a second pass
+  through the table and every column of the Hessian two passes with dual numbers.
+- Orders 3 and 4: the fit uses Newton's method from the start values instead of L-BFGS-B followed by Newton's method, in the
+  coordinates of the stationary mean where they exist (new: also for the log link with a constant among the covariates).
+  The second run from a start next to the unit root is made for every fit with moderate counts (before: only if the
+  autoregressive coefficients summed to 0.75 or more); it finds a higher maximum for some series, so estimates can change.
+- Two errors for nearly deterministic series are gone: "component rates" slightly negative by rounding at the unit root, and,
+  with the identity link, an innovation rate that is not positive at one of the first `order` time points (the constraint
+  left out these rows of the covariates).
+- Relu link, all orders: a fit with some `lambda_t` at the floor of the link could pass the optimality check at a point that
+  is not a maximum. The coordinates of the stationary mean, in which the fit runs next to the unit root and after a failed
+  check, scale `x_t' beta` but not the floor, so that the run maximised another likelihood. Such a run is now finished in the
+  natural parameters, and the estimate can change.
+- The projection of the estimate onto the active constraints at the end of the fit could cost likelihood next to the unit
+  root; the point before the projection is now kept if its likelihood is higher.
 
 ## 0.3.0
 

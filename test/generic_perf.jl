@@ -1,5 +1,5 @@
-# Fast evaluation (run-based layout, adjoint gradient, blocked-tangent Hessian, greedy threads) against the
-# C++ fixtures and the ForwardDiff reference of the generic core.
+# Fast evaluation (run-based layout, derivatives from the table of the value, greedy threads) against the C++ fixtures
+# and the ForwardDiff reference of the generic core.
 using ForwardDiff
 using Random
 using Test
@@ -11,7 +11,7 @@ include("fixtures/generic_fixtures.jl")
     maxerr = Dict("value" => 0.0, "gradient" => 0.0, "hessian" => 0.0, "ad_gradient" => 0.0, "ad_hessian" => 0.0)
     nth = 2
 
-    @testset "against the C++ fixtures (value, adjoint gradient, forward-over-adjoint Hessian)" begin
+    @testset "against the C++ fixtures (value, gradient, Hessian)" begin
         for f in FIX_NLL
             prob = Coconots.HOProblem(f.data, f.p)
             r = Coconots.ho_eval(prob, f.q, f.gp; xreg = f.xreg, link = f.link, mean = f.mean,
@@ -25,7 +25,7 @@ include("fixtures/generic_fixtures.jl")
         end
     end
 
-    @testset "adjoint against ForwardDiff of ho_negloglik" begin
+    @testset "derivatives against ForwardDiff of ho_negloglik" begin
         for f in FIX_NLL[1:3:end]
             prob = Coconots.HOProblem(f.data, f.p)
             fun(q) = Coconots.ho_negloglik(prob, q, f.gp; xreg = f.xreg, link = f.link, mean = f.mean)
@@ -38,12 +38,30 @@ include("fixtures/generic_fixtures.jl")
             @test e1 < 1e-9
             @test e2 < 1e-9
         end
+        # orders 3 and 4 in the coordinates of the stationary mean, in which the fit starts
+        y = [2, 1, 3, 0, 1, 2, 2, 1, 0, 3, 1, 1]
+        X = hcat(ones(12), sin.(1:12))
+        for p in 3:4, gp in (false, true), cov in (false, true)
+            alpha = collect(1.0:(2^p - 1)) ./ 4^p
+            q = vcat(cov ? Float64[] : [1.3], alpha, gp ? [0.2] : Float64[], cov ? [0.3, 0.2] : Float64[])
+            kw = (xreg = cov ? X : nothing, mean = true)
+            prob = Coconots.HOProblem(y, p)
+            fun(q) = Coconots.ho_negloglik(prob, q, gp; kw...)
+            r = Coconots.ho_eval(prob, q, gp; kw..., grad = :hessian)
+            @test relerr(r.gradient, ForwardDiff.gradient(fun, q)) < 1e-9
+            @test relerr(r.hessian, ForwardDiff.hessian(fun, q)) < 1e-9
+        end
     end
 
-    @testset "weights derivative" begin
+    @testset "weights and their derivatives in eta" begin
         for eta in (0.0, 1e-3, 0.2, 0.9), K in (1, 6)
-            w, dw = Coconots.ho_borel_dw(eta, K, true)
-            @test dw ≈ ForwardDiff.derivative(e -> Coconots.ho_borel(e, K, true), eta) atol = 1e-12
+            wt = Coconots.HOWeights(eta, K)
+            b(e) = Coconots.ho_borel(e, K, true) ./ (1:K)
+            db(e) = ForwardDiff.derivative(b, e)
+            @test wt.w ≈ Coconots.ho_borel(eta, K, true) rtol = 1e-13
+            @test wt.b ≈ b(eta) rtol = 1e-13
+            @test wt.b1 ≈ db(eta) atol = 1e-12
+            @test wt.b2 ≈ (eta == 0 ? (db(1e-7) .- db(0.0)) ./ 1e-7 : ForwardDiff.derivative(db, eta)) atol = eta == 0 ? 1e-5 : 1e-10
         end
     end
 

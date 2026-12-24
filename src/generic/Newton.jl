@@ -267,6 +267,56 @@ function ho_newton(fgh, f, x0::AbstractVector{Float64}, A::AbstractMatrix{Float6
     return (par = x, derivs = keep ? d : nothing, status = status, active = W)
 end
 
+# step from x to the minimum of the quadratic model with the gradient g and the Hessian H on A x + b >= 0
+function ho_model_step(x, g, H, A, b, tol_dec)
+    model(z) = (h = H * (z - x); (value = dot(g .+ h ./ 2, z - x), gradient = g .+ h, hessian = H))
+    return ho_newton(model, z -> model(z).value, x, A, b; tol_dec = tol_dec, maxit = 200).par .- x
+end
+
+"""
+    ho_sqp(fgh, x, A, b; tol = 1e-8, maxit = 60)
+
+Newton's method for the constraints `A x + b >= 0` with all of them in the quadratic model: every step goes to (or
+towards) the minimum of the model over the polytope, found by ho_newton on the model, so that the active set can change
+by many rows per evaluation of `fgh` (value, gradient, Hessian). An indefinite Hessian is replaced by the one with the
+absolute eigenvalues; steps are halved until the value decreases. Ends when the predicted decrease is at most `tol`
+(with that last step taken) or after `maxit` iterations; returns the point reached. Port of coco_ho_sqp.
+"""
+function ho_sqp(fgh, x0::Vector{Float64}, A::AbstractMatrix{Float64}, b::AbstractVector{Float64}; tol::Float64 = 1e-8,
+        maxit::Int = 60)
+    x = copy(x0)
+    d = fgh(x)
+    for _ in 1:maxit
+        g, H = d.gradient, d.hessian
+        (all(isfinite, g) && all(isfinite, H)) || break
+        pd = issuccess(cholesky!(Symmetric(copy(H), :U); check = false))
+        if !pd
+            e = eigen(Symmetric(H))
+            a = abs.(e.values)
+            H = Matrix(Symmetric(e.vectors * (max.(a, 1e-8 * maximum(a)) .* e.vectors')))
+        end
+        s = ho_model_step(x, g, H, A, b, tol / 100)
+        dec = -dot(g, s)
+        dec > tol || return pd ? x .+ s : x
+        t = 1.0
+        dn = d
+        while true
+            dn = try
+                fgh(x .+ t .* s)
+            catch
+                HO_FIT_RETHROW[] && rethrow()
+                nothing
+            end
+            dn !== nothing && isfinite(dn.value) && dn.value < d.value - 1e-4 * t * dec && break
+            t /= 2
+            t < 1e-10 && return x
+        end
+        x = x .+ t .* s
+        d = dn
+    end
+    return x
+end
+
 """
     ho_face_vcov(H, AW)
 

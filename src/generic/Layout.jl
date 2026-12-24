@@ -142,7 +142,7 @@ end
 @inline lenset!(m::Dict{Int, UInt8}, k::Int, v::UInt8) = (m[k] = v; nothing)
 
 """
-    ho_close(pd, ext, pstr, K, rule, opo, olen, plen, base = -1.0, ord = 0)
+    ho_close(pd, ext, pstr, K, rule, opo, olen, plen, base = -1.0, ord = 0, all = false)
 
 Dependency closure of observed prefixes opo (offsets) with run lengths olen: the prefixes needed are those
 reachable by y -> y - k 1_S', S' a set of prefix coordinates containing the leader j(y), k <= K. The run of a
@@ -150,9 +150,10 @@ dependency is as long as the longest run of the prefixes depending on it. plen (
 for absent prefixes on entry) gets the run lengths; returns the needed prefixes by level (coordinate sum),
 ascending offsets. Only steps k = 1 are taken (the step k is the step 1 repeated k times, as in C++).
 base >= 0: stop with the memory error as soon as base plus the bytes counted so far exceed the limit.
+all: every prefix below an observed one instead (steps y -> y - e_i).
 """
 function ho_close(pd::Int, ext::Vector{Int}, pstr::Vector{Int}, K::Int, rule::Int, opo::AbstractVector{Int},
-        olen::AbstractVector{Int}, plen, base::Float64 = -1.0, ord::Int = 0)
+        olen::AbstractVector{Int}, plen, base::Float64 = -1.0, ord::Int = 0, all::Bool = false)
     maxlev = 0
     for j in 1:pd
         maxlev += ext[j] - 1
@@ -187,6 +188,15 @@ function ho_close(pd::Int, ext::Vector{Int}, pstr::Vector{Int}, K::Int, rule::In
                 c[i] = r ÷ pstr[i]
                 r %= pstr[i]
             end
+            if all
+                for i in 1:pd
+                    c[i] == 0 && continue
+                    lq = lenget(plen, po - pstr[i])
+                    lq == 0 && push!(lv[l], po - pstr[i])
+                    lq < len && lenset!(plen, po - pstr[i], len)
+                end
+                continue
+            end
             j = ho_rule(c, pd, rule)
             no = 0
             for i in 0:(pd - 1)
@@ -215,6 +225,19 @@ function ho_close(pd::Int, ext::Vector{Int}, pstr::Vector{Int}, K::Int, rule::In
         sort!(lv[l + 1])
     end
     return lv
+end
+
+# Prefixes y - 1_S - 1_R (S, R sets of prefix coordinates, possibly empty) that value and derivatives of a Poisson window
+# with the prefix c (offset po) read (ho_unit!), with the run length len, behind those in v and l.
+function ho_deriv_prefixes!(v::Vector{Int}, l::Vector{Int}, c::AbstractVector{Int}, pd::Int, pstr::Vector{Int}, po::Int, len::Int)
+    off(S) = sum(((S >> (i - 1)) & 1) * pstr[i] for i in 1:pd; init = 0)
+    fits(m, S) = all(((S >> (i - 1)) & 1) == 0 || c[i] >= m for i in 1:pd)
+    for S in 0:((1 << pd) - 1), R in S:((1 << pd) - 1)
+        (fits(1, S | R) && fits(2, S & R)) || continue
+        push!(v, po - off(S) - off(R))
+        push!(l, len)
+    end
+    return nothing
 end
 
 # Lower bound of the number of prefixes of the closure of the window prefix c0 (see the C++ source for the
@@ -262,7 +285,7 @@ end
     HOLayout
 
 Run-based table layout of the order-p recursion on the closure of the observed windows (ho_layout), a dense
-box (ho_box_layout), or one window of the covariate path (ho_set_window!).
+box (ho_box_layout), or one window of the covariate path (ho_window_fill!).
 """
 mutable struct HOLayout
     d::Int
@@ -290,16 +313,17 @@ mutable struct HOLayout
     lwork::Vector{Float64}       # terms of level l
     wcell::Vector{Int}           # distinct windows (0-based cell, ascending)
     wcnt::Vector{Int}            # and their multiplicities
+    wpo::Vector{Int}             # and prefix offsets
 end
 
 HOLayout() = HOLayout(0, 0, 0, 0, 0, 0, false, false, 0, zeros(Int, 5), zeros(Int, 5), 0.0, 0.0, Int32[], UInt8[],
-    Dict{Int, Int32}(), Dict{Int, UInt8}(), Int32[], Int[], Int[], Float64[], Int[], Float64[], Int[], Int[])
+    Dict{Int, Int32}(), Dict{Int, UInt8}(), Int32[], Int[], Int[], Float64[], Int[], Float64[], Int[], Int[], Int[])
 
 ho_nchunks(L::HOLayout) = length(L.cpos) - 1
 
 # bytes held by the index structures of the layout
 function ho_layout_bytes(L::HOLayout)
-    return 4.0 * (length(L.pstart) + length(L.pref) + length(L.wcell) + length(L.wcnt) + length(L.cpos) +
+    return 4.0 * (length(L.pstart) + length(L.pref) + length(L.wcell) + length(L.wcnt) + length(L.wpo) + length(L.cpos) +
                   length(L.clev)) + length(L.plen) + 16.0 * (length(L.hstart))
 end
 
@@ -362,20 +386,24 @@ function ho_box_layout(ext::AbstractVector{Int})
     L.lwork = [0.0]
     L.wcell = [L.ncells - 1]
     L.wcnt = [1]
+    L.wpo = [L.npref - 1]
     return L
 end
 
 """
-    ho_layout(d, win, K, ord; single = false, extra = 0.0)
+    ho_layout(d, win, K, ord; single = false, extra = 0.0, deriv = false)
 
 Layout of the closure of the nw observed windows (rows of the nw x d matrix win) of the order-ord model; K is
 the largest weight index used (1 for Poisson); single: rule of the single windows of the simulators; extra:
-bytes already held by the caller (counted against the memory limit).
+bytes already held by the caller (counted against the memory limit); deriv: with the cells that the derivatives of
+the likelihood read (ho_unit!; K > 1: all cells below the windows).
 """
-function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; single::Bool = false, extra::Float64 = 0.0)
+function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; single::Bool = false, extra::Float64 = 0.0,
+        deriv::Bool = false)
     L = HOLayout()
     L.d = d
-    L.rule = ho_rule_for(K, single)
+    L.rule = ho_rule_for(K, single || deriv)
+    all = deriv && K > 1
     nw = size(win, 1)
     fill!(L.ext, 1)
     for j in 1:d
@@ -406,14 +434,21 @@ function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; single::B
                 c[j] = r ÷ L.pstr[j]
                 r %= L.pstr[j]
             end
-            n = ho_prefix_lower(c, pd, L.rule)
+            n = all ? prod(c[j] + 1.0 for j in 1:pd) : ho_prefix_lower(c, pd, L.rule)
             lp = max(lp, n)
             lc = max(lc, n * olen[i])
         end
         ho_check_limit(fixed + 12.0 * lp + 8.0 * lc, ord; atleast = true)
     end
+    opo, ole = key, olen
+    if deriv && !all
+        opo, ole = copy(key), copy(olen)
+        for i in 1:nw
+            ho_deriv_prefixes!(opo, ole, @view(win[i, 1:pd]), pd, L.pstr, key[i], olen[i])
+        end
+    end
     plen = L.hashed ? Dict{Int, UInt8}() : zeros(UInt8, L.npref)
-    lv = ho_close(pd, L.ext, L.pstr, K, L.rule, key, olen, plen, fixed, ord)
+    lv = ho_close(pd, L.ext, L.pstr, K, L.rule, opo, ole, plen, fixed, ord, all)
     L.pref = Int32[]
     cells = 0.0
     L.maxlen = 0
@@ -487,9 +522,11 @@ function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; single::B
         st, _ = ho_run(L, key[i])
         cell[i] = st + win[i, pd + 1]
     end
-    sort!(cell)
+    ordw = sortperm(cell)
+    cell = cell[ordw]
     L.wcell = Int[]
     L.wcnt = Int[]
+    L.wpo = Int[]
     i = 1
     while i <= nw
         j = i + 1
@@ -498,6 +535,7 @@ function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; single::B
         end
         push!(L.wcell, cell[i])
         push!(L.wcnt, j - i)
+        push!(L.wpo, key[ordw[i]])
         i = j
     end
     return L
@@ -506,120 +544,80 @@ end
 """
     HOWinSet
 
-Closures of the single windows of the covariate path, built once per problem: the needed prefixes (by level) and
-run lengths of window i at off[i]+1..off[i+1].
+Tables of the single windows of the covariate path (every term has its own rates), described once per problem. The
+coordinate with the largest count changes places with the last one, so that the runs are long. K > 1: the box of the
+window, nearly all cells of which value and derivatives need. K = 1: the closure, for window i the entries
+off[i]+1..off[i+1] of runs (by level): the counts of the prefix and the length of the run, d bytes for a run.
 """
 struct HOWinSet
-    po::Vector{Int32}
-    len::Vector{UInt8}
+    y::Matrix{Int}               # the windows (columns)
+    from::Vector{Int}            # place (1-based) of the largest count
+    runs::Vector{UInt8}
     off::Vector{Int}
-    cells::Vector{Int}
     maxcells::Int
     maxnpref::Int
     totcells::Float64
 end
 
-ho_winset_bytes(W::HOWinSet) = 5.0 * length(W.po) + 8.0 * length(W.off)
+ho_winset_bytes(W::HOWinSet) = 8.0 * (length(W.y) + length(W.from) + length(W.off)) + length(W.runs)
 
 function ho_winset(d::Int, win::AbstractMatrix{Int}, K::Int)
-    pd = d - 1
-    nw = size(win, 1)
-    po = Int32[]
-    len = UInt8[]
+    pd, nw = d - 1, size(win, 1)
+    capped(bytes) = bytes > HO_MEM_LIMIT[] &&
+        throw(ErrorException("coconots: the table of one window exceeds the memory cap"))
+    y = permutedims(win[:, 1:d])
+    from = fill(d, nw)
+    runs = UInt8[]
     off = [0]
-    cellsw = zeros(Int, nw)
-    maxcells = 0
-    maxnpref = 0
+    maxcells = maxnpref = 0
     tot = 0.0
     for i in 1:nw
-        np = 1.0
         for j in 1:pd
-            np *= win[i, j] + 1.0
+            y[j, i] > y[from[i], i] && (from[i] = j)
         end
-        np * 5.0 > HO_MEM_LIMIT[] && throw(ErrorException("coconots: the index map of one window exceeds the memory cap"))
+        y[from[i], i], y[d, i] = y[d, i], y[from[i], i]
+        np = prod(y[j, i] + 1.0 for j in 1:pd; init = 1.0)
+        capped(np * (K > 1 ? 8.0 * (y[d, i] + 1) : 5.0))
         maxnpref = max(maxnpref, Int(np))
+        if K > 1
+            maxcells = max(maxcells, Int(np) * (y[d, i] + 1))
+            tot += np * (y[d, i] + 1)
+        end
     end
+    K > 1 && return HOWinSet(y, from, runs, off, maxcells, maxnpref, tot)
+    L = HOLayout()
     plen = zeros(UInt8, maxnpref)
-    ext = zeros(Int, 5)
-    pstr = zeros(Int, 5)
-    rule = ho_rule_for(K, true)
     for i in 1:nw
-        for j in 1:d
-            ext[j] = win[i, j] + 1
-        end
-        if pd > 0
-            pstr[pd] = 1
-            for j in (pd - 1):-1:1
-                pstr[j] = pstr[j + 1] * ext[j + 1]
-            end
-        end
-        key = 0
-        for j in 1:pd
-            key += win[i, j] * pstr[j]
-        end
-        lv = ho_close(pd, ext, pstr, K, rule, [key], [win[i, d] + 1], plen)
+        ho_set_box!(L, y, i)
+        key, olen = Int[], Int[]
+        ho_deriv_prefixes!(key, olen, @view(y[1:pd, i]), pd, L.pstr, L.npref - 1, L.rl)
         cells = 0
-        for l in eachindex(lv), q in lv[l]
-            push!(po, q)
-            push!(len, plen[Int(q) + 1])
-            cells += plen[Int(q) + 1]
-            plen[Int(q) + 1] = 0
+        for lev in ho_close(pd, L.ext, L.pstr, K, ho_rule_for(K, true), key, olen, plen), po in lev
+            r = Int(po)
+            for j in 1:pd
+                push!(runs, r ÷ L.pstr[j])
+                r %= L.pstr[j]
+            end
+            push!(runs, plen[po + 1])
+            cells += plen[po + 1]
+            plen[po + 1] = 0
         end
-        cells * 8.0 > HO_MEM_LIMIT[] && throw(ErrorException("coconots: the table of one window exceeds the memory cap"))
-        cellsw[i] = cells
+        capped(8.0 * cells)
+        capped(length(runs))
         maxcells = max(maxcells, cells)
         tot += cells
-        push!(off, length(po))
+        push!(off, length(runs))
     end
-    return HOWinSet(po, len, off, cellsw, maxcells, maxnpref, tot)
+    return HOWinSet(y, from, runs, off, maxcells, maxnpref, tot)
 end
 
-# the tables of one window of the covariate path: closure of window i of W, plen/pstart reused between windows
-function ho_set_window!(L::HOLayout, d::Int, win, i::Int, W::HOWinSet, K::Int)
-    L.d = d
-    L.dense = false
+# the dense box of the window y[:, i] in L
+function ho_set_box!(L::HOLayout, y::Matrix{Int}, i::Int)
+    L.d = size(y, 1)
+    for j in 1:L.d
+        L.ext[j] = y[j, i] + 1
+    end
+    L.dense = true
     L.hashed = false
-    L.rule = ho_rule_for(K, true)
-    for j in 1:d
-        L.ext[j] = win[i, j] + 1
-    end
-    ho_strides!(L)
-    if length(L.plen) < W.maxnpref
-        L.plen = zeros(UInt8, W.maxnpref)
-        L.pstart = zeros(Int32, W.maxnpref)
-    end
-    a, b = W.off[i] + 1, W.off[i + 1]
-    n = b - a + 1
-    resize!(L.pref, n)
-    at = 0
-    L.maxlen = 0
-    @inbounds for k in 1:n
-        po = W.po[a + k - 1]
-        len = W.len[a + k - 1]
-        L.pref[k] = po
-        L.plen[po + 1] = len
-        L.pstart[po + 1] = at
-        at += len
-        L.maxlen = max(L.maxlen, Int(len))
-    end
-    L.ncells = at
-    L.cpos = [0, n]
-    L.clev = [0, 1]
-    L.cwork = [0.0]
-    L.corder = [0]
-    L.lwork = [0.0]
-    key = 0
-    for j in 1:L.pd
-        key += win[i, j] * L.pstr[j]
-    end
-    L.wcell = [Int(L.pstart[key + 1]) + win[i, L.pd + 1]]
-    L.wcnt = [1]
-    return L
-end
-
-function ho_clear_window!(L::HOLayout)
-    @inbounds for po in L.pref
-        L.plen[po + 1] = 0
-    end
-    return L
+    return ho_strides!(L)
 end

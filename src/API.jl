@@ -47,9 +47,9 @@ or "GP"). Parameter layout (also of `starting_values`): `lambda, alpha[s][, eta]
 size and then lexicographically), `alpha[s][, eta], beta1, ..., betak` with covariates
 (`lambda_t = link(covariates[t, :]' * beta)`, `link` one of "log", "identity", "relu", "softplus").
 
-By default the generic model of the R package is fitted (box-constrained L-BFGS-B, then an active-set Newton
-method with a certificate of optimality, standard errors on the active face); `b_beta` is the start of the
-regression coefficients. With `legacy = true` the frozen code of version 0.2.1 runs (orders 1 and 2 only;
+By default the generic model of the R package is fitted (box-constrained L-BFGS-B at orders 1 and 2, Newton's method
+with the constraints in its quadratic model at orders 3 and 4, then an active-set Newton method with a certificate of
+optimality, standard errors on the active face); `b_beta` is the start of the regression coefficients. With `legacy = true` the frozen code of version 0.2.1 runs (orders 1 and 2 only;
 `lower_bound_covariates, max_loop, optimizer, adtype, box_constrained` and the keywords of
 `Optimization.solve` apply only there).
 
