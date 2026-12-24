@@ -306,8 +306,9 @@ same_face(A1, A2) = size(A1, 1) == 0 || size(A2, 1) == 0 ? size(A1, 1) == size(A
         y6 = [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6,
             6, 7, 6, 7, 7, 7, 7, 8, 8, 8, 8]
         @test fit_v("Poisson", 2, y6, hcat(ones(50), 1:50 .> 25), "identity") > -25.30
-        # order 4 without a certificate: the run is repeated with L-BFGS-B (else -4.27)
-        @test fit_v("GP", 4, [0, 1, 1, 0, 4, 2, 1, 3, 3, 4], hcat(ones(10), s(10)), "softplus") > -4.01
+        # order 3 without a certificate: the run is repeated with L-BFGS-B (else -16.37)
+        @test fit_v("GP", 3, vcat([3, 2, 2, 4, 3, 2, 2, 3, 1, 2, 2, 2, 2], zeros(Int, 12)), hcat(ones(25), 1995 .+ (0:24) ./ 12),
+            "identity") > -15.62
     end
 
     @testset "next to the unit root the estimate keeps the bound of sum(alpha)" begin
