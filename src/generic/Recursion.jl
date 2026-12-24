@@ -205,8 +205,8 @@ those of the C++ code. `gate` (HOMemGate): the bytes of the tables are charged t
 function ho_cond_run(p::Int, th::AbstractVector{S}, w::AbstractVector{S}, K::Int, hist::AbstractVector{<:Integer},
         rmax::Int; gate = nothing, nthreads::Int = 1) where {S <: Real}
     h = Int.(hist)
-    L1 = ho_layout(p + 1, reshape(vcat(h, rmax), 1, :), K, p; single = true)
-    L0 = ho_layout(p, reshape(h, 1, :), K, p; single = true, extra = ho_layout_bytes(L1) + 8.0 * L1.ncells)
+    L1 = ho_layout(p + 1, reshape(vcat(h, rmax), 1, :), K, p)
+    L0 = ho_layout(p, reshape(h, 1, :), K, p; extra = ho_layout_bytes(L1) + 8.0 * L1.ncells)
     need = sizeof(S) * (L1.ncells + L0.ncells) + ho_layout_bytes(L1) + ho_layout_bytes(L0)
     if gate !== nothing
         ho_check_limit(need + (HO_MEM_CAP - gate.hard), p)

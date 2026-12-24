@@ -335,7 +335,7 @@ end
 
 b_k = exp(-k eta) (k eta)^(k-1) / k!, k = 1..K, the derivative of the scaled component probability of the count k in its
 rate at rate 0 (Poisson, eta = 0: 1, 0, 0, ...), with its derivatives b1, b2 in eta, and the weights w_k = k b_k of
-the recursion. Written in powers of eta, so that eta = 0 is not special.
+the recursion. Written in powers of e eta: eta = 0 is not special, and a power underflows only if b_k does.
 """
 struct HOWeights
     w::Vector{Float64}
@@ -345,15 +345,16 @@ struct HOWeights
 end
 function HOWeights(eta::Float64, K::Int)
     wt = HOWeights(zeros(K), zeros(K), zeros(K), zeros(K))
-    e1, e2, e3 = 1.0, 0.0, 0.0                   # eta^(k-1), eta^(k-2), eta^(k-3) (0 where their factor is 0)
+    e = exp(1.0)
+    e1, e2, e3 = 1.0, 0.0, 0.0                   # (e eta)^(k-1), e (e eta)^(k-2), e^2 (e eta)^(k-3) (0 where their factor is 0)
     for i in 1:K
         k = Float64(i)
-        f = exp((k - 1) * log(k) - logfactorial(i) - k * eta)
+        f = exp((k - 1) * (log(k) - 1) - logfactorial(i) - k * eta)
         wt.b[i] = f * e1
         wt.b1[i] = f * ((k - 1) * e2 - k * e1)
         wt.b2[i] = f * ((k - 1) * (k - 2) * e3 - 2 * k * (k - 1) * e2 + k * k * e1)
         wt.w[i] = k * wt.b[i]
-        e3, e2, e1 = e2, e1, e1 * eta
+        e3, e2, e1 = e * e2, e * e1, e1 * (e * eta)
     end
     return wt
 end
@@ -730,13 +731,13 @@ function ho_theta!(th::Vector{Float64}, m::Vector{Float64}, lam::Float64, c::Vec
 end
 
 """
-    ho_table_nll(Val(gp), eng, q, xreg, lf, ldf, mean, deriv, nthreads)
+    ho_table_nll(Val(gp), eng, q, xreg, lf, ldf, coord, deriv, nthreads)
 
-Negative log-likelihood from the tables of the recursion (lf, ldf: link and its derivative); deriv >= 1: its gradient,
-deriv = 2: and Hessian. One pass over the tables gives all of them (ho_unit!). The terms are summed in blocks that do
+Negative log-likelihood from the tables of the recursion (lf, ldf: link and its derivative; coord as in ho_unit_rates);
+deriv >= 1: its gradient, deriv = 2: and Hessian (not for coord = :box). One pass over the tables gives all of them (ho_unit!). The terms are summed in blocks that do
 not depend on the number of threads, and so does the result.
 """
-function ho_table_nll(gpv::Val{GP}, eng::HOEngine, q::Vector{Float64}, xreg, lf::F1, ldf::F2, mean::Bool, deriv::Int,
+function ho_table_nll(gpv::Val{GP}, eng::HOEngine, q::Vector{Float64}, xreg, lf::F1, ldf::F2, coord::Symbol, deriv::Int,
         nthreads::Int) where {GP, F1, F2}
     prob = eng.prob
     p, np = prob.p, length(q)
@@ -747,7 +748,7 @@ function ho_table_nll(gpv::Val{GP}, eng::HOEngine, q::Vector{Float64}, xreg, lf:
     ib = cov ? ((last(ia) + GP + 1):np) : (1:1)  # beta or the constant rate
     nb = length(ib)
     K = GP ? max(prob.K, 1) : 1
-    c = ho_rates(q[ia], p; mean = mean)
+    c = ho_unit_rates(q[ia], p, coord)
     wt = HOWeights(GP ? q[ie] : 0.0, K)
     nterms = size(prob.win, 1)
     tot = HOSums(nth, nb, deriv)
@@ -813,8 +814,8 @@ function ho_table_nll(gpv::Val{GP}, eng::HOEngine, q::Vector{Float64}, xreg, lf:
     # from c to alpha: c = b + A alpha (mean), or (b + A alpha) / (1 - sum(alpha)) with d c / d alpha_i = (A_i + c) / (1 - s),
     # d2 c / d alpha_i d alpha_j = (A_i + A_j + 2 c) / (1 - s)^2
     A = HO_AMAT[p]
-    si = mean ? 1.0 : 1 / (1 - sum(q[ia]))
-    J = mean ? A : (A .+ c) .* si
+    si = coord === :nat ? 1 / (1 - sum(q[ia])) : 1.0
+    J = coord === :box ? ForwardDiff.jacobian(u -> ho_rates_flow(u, p), q[ia]) : coord === :mean ? A : (A .+ c) .* si
     grad[ia] = -(J' * tot.g)
     grad[ib] = -tot.gb
     GP && (grad[ie] = -tot.g[1])
@@ -822,7 +823,7 @@ function ho_table_nll(gpv::Val{GP}, eng::HOEngine, q::Vector{Float64}, xreg, lf:
     H = zeros(np, np)
     HJ = tot.H * J
     H[ia, ia] = J' * HJ
-    if !mean
+    if coord === :nat
         a = A' * tot.g .+ dot(c, tot.g)
         H[ia, ia] .+= (a .+ a') .* si^2
     end
@@ -932,7 +933,7 @@ end
 
 # negative log-likelihood and, with wantg, its gradient; q with the shift of
 # ho_cov_eval as an extra last entry: the gradient has the derivatives in the linear predictors behind the parameters
-function ho_nll_grad(eng::HOEngine, q::AbstractVector{S}, gp::Bool, xreg, link::AbstractString, mean::Bool,
+function ho_nll_grad(eng::HOEngine, q::AbstractVector{S}, gp::Bool, xreg, link::AbstractString, coord::Symbol,
         wantg::Bool, nthreads::Int) where {S <: Real}
     prob = eng.prob
     p = prob.p
@@ -946,7 +947,7 @@ function ho_nll_grad(eng::HOEngine, q::AbstractVector{S}, gp::Bool, xreg, link::
     o_eta = o
     eta = gp ? q[o + 1] : zero(S)
     gp && (o += 1)
-    c = ho_rates(alpha, p; mean = mean)
+    c = ho_unit_rates(alpha, p, coord)
     gc = zeros(S, nth)
     glam = zero(S)
     geta = zero(S)
@@ -970,20 +971,14 @@ function ho_nll_grad(eng::HOEngine, q::AbstractVector{S}, gp::Bool, xreg, link::
     else
         val, gc, gbeta, geta, gs = ho_cov_eval(eng, q, gp, xreg, link, c, eta, wantg, nthreads, o)
         length(q) == o + length(gbeta) && empty!(gs)
-        isinf(ho_value(val)) && return (val, wantg ? zeros(S, o + length(gbeta) + length(gs)) : nothing)
+        isinf(ho_value(val)) && return (S(Inf), wantg ? zeros(S, o + length(gbeta) + length(gs)) : nothing)
     end
     wantg || return (-val, nothing)
     grad = zeros(S, max(o + length(gbeta) + length(gs), length(q)))
     cov || (grad[1] = -glam)
-    sinv = 1 / (1 - sum(alpha))
-    A = HO_AMAT[p]
-    for i in 1:nU
-        g = zero(S)
-        for m in 1:(nth - 1)
-            g += gc[m + 1] * (mean ? A[m + 1, i] : (A[m + 1, i] + c[m + 1]) * sinv)
-        end
-        grad[o_blk + i] = -g
-    end
+    J = coord === :box ? ForwardDiff.jacobian(u -> ho_rates_flow(u, p), alpha) :
+        coord === :mean ? HO_AMAT[p] : (HO_AMAT[p] .+ c) .* (1 / (1 - sum(alpha)))
+    grad[(o_blk + 1):(o_blk + nU)] = -(J' * gc)
     gp && (grad[o_eta + 1] = -geta)
     for j in eachindex(gbeta)
         grad[o + j] = -gbeta[j]
@@ -1002,7 +997,7 @@ ho_hess_nt(n::Int) = argmin(nt -> (nt == 1 ? 2.4 : nt == 5 ? 0.92 : 0.8) * nt * 
 # With covariates beta enters q_t only through the linear predictor m_t = x_t' beta: one tangent, the common shift of all
 # m_t, gives the derivatives h_t of the scores d(-log q_t) / d m_t, so that H_beta,beta = sum_t h_t x_t x_t'. The columns
 # of beta are rows of the other columns: the number of tangents does not depend on the number of covariates.
-function ho_hess_blocks(::Val{NT}, eng::HOEngine, q::Vector{Float64}, gp, xreg, link, mean, nthreads::Int, tc::Int) where {NT}
+function ho_hess_blocks(::Val{NT}, eng::HOEngine, q::Vector{Float64}, gp, xreg, link, coord, nthreads::Int, tc::Int) where {NT}
     n = length(q)
     nb = xreg === nothing ? 0 : size(xreg, 2)
     o = n - nb                                  # directions 1..o: the parameters before beta; o + 1: the shift
@@ -1018,7 +1013,7 @@ function ho_hess_blocks(::Val{NT}, eng::HOEngine, q::Vector{Float64}, gp, xreg, 
             seed(k) = ForwardDiff.Partials(ntuple(j -> k == (blk - 1) * NT + j ? 1.0 : 0.0, Val(NT)))
             qd = [HODual{NT}(q[k], seed(k <= o ? k : 0)) for k in 1:n]
             xreg === nothing || push!(qd, HODual{NT}(0.0, seed(o + 1)))
-            _, gd = ho_nll_grad(eng, qd, gp, xreg, link, mean, true, inner)
+            _, gd = ho_nll_grad(eng, qd, gp, xreg, link, coord, true, inner)
             for j in 1:NT
                 b = (blk - 1) * NT + j
                 b > nd && break
@@ -1050,17 +1045,20 @@ function ho_hess_blocks(::Val{NT}, eng::HOEngine, q::Vector{Float64}, gp, xreg, 
 end
 
 """
-    ho_eval(prob, q, gp; xreg = nothing, link = "log", mean = false, grad = :gradient, nthreads = Threads.nthreads())
+    ho_eval(prob, q, gp; xreg = nothing, link = "log", mean = false, box = false, grad = :gradient, nthreads = Threads.nthreads())
 
 Negative log-likelihood of the order-p model at q = [lambda] alpha [eta] [beta] (natural coefficients; see
 ho_negloglik) with its exact gradient and, for grad = :hessian, Hessian. prob is an HOEngine (or an HOProblem, then the
 table structures are built for this call only). grad is :none, :gradient or :hessian. Returns (value, gradient,
-hessian); fields not asked for are nothing. The result does not depend on nthreads. A nonpositive lambda_t gives the
+hessian); fields not asked for are nothing. box = true: q has the fractions u_T in place of alpha (no Hessian). The result does not depend on nthreads. A nonpositive lambda_t gives the
 value Inf and a zero gradient.
 """
 function ho_eval(eng::HOEngine, q::AbstractVector{<:Real}, gp::Bool; xreg::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
-        link::AbstractString = "log", mean::Bool = false, grad::Symbol = :gradient, nthreads::Int = Threads.nthreads())
+        link::AbstractString = "log", mean::Bool = false, box::Bool = false, grad::Symbol = :gradient,
+        nthreads::Int = Threads.nthreads())
     grad in (:none, :gradient, :hessian) || throw(ArgumentError("grad must be :none, :gradient or :hessian"))
+    box && grad == :hessian && throw(ArgumentError("ho_eval: no Hessian in the box coordinates"))
+    coord = box ? :box : mean ? :mean : :nat
     p = eng.prob.p
     nU = (1 << p) - 1
     cov = xreg !== nothing
@@ -1070,18 +1068,18 @@ function ho_eval(eng::HOEngine, q::AbstractVector{<:Real}, gp::Bool; xreg::Union
     qv = Float64.(q)
     if !ho_direct(p, gp, cov)
         deriv = grad == :none ? 0 : grad == :gradient ? 1 : 2
-        return ho_table_nll(Val(gp), eng, qv, xreg, ho_link(link), ho_link_deriv(link), mean, deriv, nthreads)
+        return ho_table_nll(Val(gp), eng, qv, xreg, ho_link(link), ho_link_deriv(link), coord, deriv, nthreads)
     end
-    val, g = ho_nll_grad(eng, qv, gp, xreg, link, mean, grad != :none, nthreads)
+    val, g = ho_nll_grad(eng, qv, gp, xreg, link, coord, grad != :none, nthreads)
     grad == :none && return (value = val, gradient = nothing, hessian = nothing)
     grad == :gradient && return (value = val, gradient = g, hessian = nothing)
     isinf(val) && return (value = val, gradient = g, hessian = fill(NaN, length(qv), length(qv)))
     n = length(qv)
     NT = ho_hess_nt(cov ? nfix + 1 : n)
     tc = cov ? 1 : min(cld(n, NT), nthreads)
-    Hc = NT == 9 ? ho_hess_blocks(Val(9), eng, qv, gp, xreg, link, mean, nthreads, tc) :
-         NT == 5 ? ho_hess_blocks(Val(5), eng, qv, gp, xreg, link, mean, nthreads, tc) :
-         ho_hess_blocks(Val(1), eng, qv, gp, xreg, link, mean, nthreads, tc)
+    Hc = NT == 9 ? ho_hess_blocks(Val(9), eng, qv, gp, xreg, link, coord, nthreads, tc) :
+         NT == 5 ? ho_hess_blocks(Val(5), eng, qv, gp, xreg, link, coord, nthreads, tc) :
+         ho_hess_blocks(Val(1), eng, qv, gp, xreg, link, coord, nthreads, tc)
     return (value = val, gradient = g, hessian = (Hc .+ Hc') ./ 2)
 end
 

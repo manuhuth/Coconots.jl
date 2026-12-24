@@ -286,9 +286,9 @@ function ho_sqp(fgh, x0::Vector{Float64}, A::AbstractMatrix{Float64}, b::Abstrac
         maxit::Int = 60)
     x = copy(x0)
     d = fgh(x)
+    ho_usable(d) || return x
     for _ in 1:maxit
-        g, H = d.gradient, d.hessian
-        (all(isfinite, g) && all(isfinite, H)) || break
+        g, H = d.gradient::Vector{Float64}, d.hessian::Matrix{Float64}
         pd = issuccess(cholesky!(Symmetric(copy(H), :U); check = false))
         if !pd
             e = eigen(Symmetric(H))
@@ -303,11 +303,11 @@ function ho_sqp(fgh, x0::Vector{Float64}, A::AbstractMatrix{Float64}, b::Abstrac
         while true
             dn = try
                 fgh(x .+ t .* s)
-            catch
-                HO_FIT_RETHROW[] && rethrow()
+            catch err
+                ho_caught(err)
                 nothing
             end
-            dn !== nothing && isfinite(dn.value) && dn.value < d.value - 1e-4 * t * dec && break
+            ho_usable(dn) && dn.value < d.value - 1e-4 * t * dec && break
             t /= 2
             t < 1e-10 && return x
         end

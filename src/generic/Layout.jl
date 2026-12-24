@@ -101,21 +101,19 @@ function ho_check_limit(bytes::Real, p::Int; atleast::Bool = false)
 end
 
 # Coordinate (0-based; pd if the prefix is zero) that the recursion uses at the cells of the run of prefix c:
-# the first nonzero entry (rule 0), the largest (rule 1: Poisson, one term per set) or the smallest positive
-# entry (rule 2); ties go to the first. P~(x) does not depend on the choice.
+# the largest entry (rule 1: Poisson, one term per set) or the smallest positive one (rule 2: Generalized Poisson, the
+# shortest weight sums); ties go to the first. P~(x) does not depend on the choice.
 function ho_rule(c::AbstractVector{Int}, pd::Int, rule::Int)
     j = pd
     @inbounds for i in 0:(pd - 1)
         c[i + 1] == 0 && continue
-        if j == pd || (rule == 1 ? c[i + 1] > c[j + 1] : (rule == 2 && c[i + 1] < c[j + 1]))
+        if j == pd || (rule == 1 ? c[i + 1] > c[j + 1] : c[i + 1] < c[j + 1])
             j = i
         end
     end
     return j
 end
-# Poisson (K = 1): largest; GP: smallest positive for the single windows of the covariate path, first nonzero
-# for the shared tables
-ho_rule_for(K::Int, single::Bool) = K == 1 ? 1 : (single ? 2 : 0)
+ho_rule_for(K::Int) = K == 1 ? 1 : 2
 
 # inner-loop terms of the forward recursion at the run of length len of prefix c
 function ho_run_work(c::AbstractVector{Int}, pd::Int, rule::Int, K::Int, len::Int)
@@ -391,18 +389,16 @@ function ho_box_layout(ext::AbstractVector{Int})
 end
 
 """
-    ho_layout(d, win, K, ord; single = false, extra = 0.0, deriv = false)
+    ho_layout(d, win, K, ord; extra = 0.0, deriv = false)
 
 Layout of the closure of the nw observed windows (rows of the nw x d matrix win) of the order-ord model; K is
-the largest weight index used (1 for Poisson); single: rule of the single windows of the simulators; extra:
-bytes already held by the caller (counted against the memory limit); deriv: with the cells that the derivatives of
-the likelihood read (ho_unit!; K > 1: all cells below the windows).
+the largest weight index used (1 for Poisson); extra: bytes already held by the caller (counted against the memory
+limit); deriv: with the cells that the derivatives of the likelihood read (ho_unit!; K > 1: all cells below the windows).
 """
-function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; single::Bool = false, extra::Float64 = 0.0,
-        deriv::Bool = false)
+function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; extra::Float64 = 0.0, deriv::Bool = false)
     L = HOLayout()
     L.d = d
-    L.rule = ho_rule_for(K, single || deriv)
+    L.rule = ho_rule_for(K)
     all = deriv && K > 1
     nw = size(win, 1)
     fill!(L.ext, 1)
@@ -441,9 +437,14 @@ function ho_layout(d::Int, win::AbstractMatrix{Int}, K::Int, ord::Int; single::B
         ho_check_limit(fixed + 12.0 * lp + 8.0 * lc, ord; atleast = true)
     end
     opo, ole = key, olen
-    if deriv && !all
-        opo, ole = copy(key), copy(olen)
+    if deriv && !all   # once per distinct prefix, with its longest run: a long series has far fewer of them than windows
+        longest = Dict{Int, Int}()
         for i in 1:nw
+            j = get!(longest, key[i], i)
+            olen[i] > olen[j] && (longest[key[i]] = i)
+        end
+        opo, ole = Int[], Int[]
+        for i in values(longest)
             ho_deriv_prefixes!(opo, ole, @view(win[i, 1:pd]), pd, L.pstr, key[i], olen[i])
         end
     end
@@ -592,7 +593,7 @@ function ho_winset(d::Int, win::AbstractMatrix{Int}, K::Int)
         key, olen = Int[], Int[]
         ho_deriv_prefixes!(key, olen, @view(y[1:pd, i]), pd, L.pstr, L.npref - 1, L.rl)
         cells = 0
-        for lev in ho_close(pd, L.ext, L.pstr, K, ho_rule_for(K, true), key, olen, plen), po in lev
+        for lev in ho_close(pd, L.ext, L.pstr, K, ho_rule_for(K), key, olen, plen), po in lev
             r = Int(po)
             for j in 1:pd
                 push!(runs, r ÷ L.pstr[j])

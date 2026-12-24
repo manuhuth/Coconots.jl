@@ -45,8 +45,9 @@ same_face(A1, A2) = size(A1, 1) == 0 || size(A2, 1) == 0 ? size(A1, 1) == size(A
             r0 = Coconots.ho_fit_eval(sp1, qq, kind, 0)
             r1 = Coconots.ho_fit_eval(sp1, qq, kind, 1)
             r2 = Coconots.ho_fit_eval(sp1, qq, kind, 2)
-            @test r0.value == r1.value == r2.value
-            @test r1.gradient == r2.gradient
+            @test r0.value == r1.value
+            @test r1.value ≈ r2.value rtol = 1e-13   # (:box: value and gradient from the fractions, the Hessian by way of the
+            @test r1.gradient ≈ r2.gradient rtol = 1e-12   # natural parameters)
             @test r2.hessian == r2.hessian'
             h = 1e-6
             fd = hcat([(Coconots.ho_fit_eval(sp1, qq .+ h .* (1:5 .== j), kind, 1).gradient .-
@@ -251,9 +252,81 @@ same_face(A1, A2) = size(A1, 1) == 0 || size(A2, 1) == 0 ? size(A1, 1) == size(A
         # quadratic function with a constraint: one step
         n = Ref(0)
         H = [2.0 0.5; 0.5 1.0]
-        fgh(x) = (n[] += 1; (value = dot(x, H * x) / 2 - x[2], gradient = H * x .- [0, 1], hessian = H))
+        fgh(x) = (n[] += 1; (value = 1 + dot(x, H * x) / 2 - x[2], gradient = H * x .- [0, 1], hessian = H))
         @test Coconots.ho_sqp(fgh, [1.0, 0.0], [1.0 0.0; 0.0 -1.0], [0.0, 0.5]) ≈ [0, 0.5] atol = 1e-12
         @test n[] == 2
+    end
+
+    @testset "series that hardly vary, are short or follow a pattern" begin
+        # component rates of 0 and several local maxima: the fits end at an admissible estimate with the likelihood of its
+        # parameters, at the maxima that version 0.3.0 found or higher ones (see test-fit-robust.R of the R package)
+        s(n) = sin.(2pi / 12 .* (1:n))
+        function fit_v(type, p, y, X = nothing, link = "log")
+            f = Coconots.ho_fit(type, p, y; xreg = X, link = link)
+            v = Coconots.ho_eval(Coconots.HOProblem(y, p), f.par, type == "GP"; xreg = X, link = link, grad = :none).value
+            @test f.loglik ≈ -v rtol = 1e-9 atol = 1e-9
+            @test f.loglik < 1e-8
+            return f.loglik
+        end
+        y1 = [0, 1, 0, 2, 3, 4, 3, 2, 3, 4, 6, 4, 3, 4, 5, 2, 1, 3, 4, 3, 3, 5, 4, 4, 2, 3, 5, 4, 2, 3, 3, 3, 2, 2, 2, 4, 5, 5, 6, 5,
+            4, 2, 1, 1, 2, 2, 3, 4, 5, 5]
+        @test fit_v("Poisson", 3, y1) > -68.6303
+        @test fit_v("Poisson", 3, [1, 2, 0, 0, 0, 1, 2, 1, 0, 0, 0, 1, 1, 2], hcat(ones(14), s(14))) > -8.9891
+        @test fit_v("Poisson", 3, vcat([0, 1, 0, 0, 0, 1, 1], zeros(Int, 13)), ones(20, 1), "identity") > -3.8333
+        @test fit_v("GP", 3, [3, 7, 3, 2, 2, 1, 3, 4, 1, 2, 3, 4, 5, 3]) > -17.1151
+        @test fit_v("Poisson", 3, vcat(ones(Int, 4), fill(5, 16))) > -12.9658
+        @test fit_v("Poisson", 2, vcat(fill(4, 23), fill(3, 57)), ones(80, 1)) > -5.15
+        # start next to the unit root (the others end at -82.8 and -93.0), start from the centre (the others: -27.02)
+        @test fit_v("Poisson", 3, repeat(1:4, 15)) > -56.6037
+        @test fit_v("Poisson", 3, vcat([1, 4, 4, 3, 3, 3, 3], ones(Int, 24), zeros(Int, 34), fill(2, 13), [1, 1])) > -24.0780
+        # large counts: a coefficient and the innovation rate end on their bounds
+        y2 = [15, 16, 19, 26, 16, 19, 15, 19, 24, 15, 18, 26, 26, 21, 22, 23, 25, 22, 22, 17, 25, 25, 16, 14, 23, 28, 24, 25, 23, 26,
+            16, 15, 11, 17, 21, 15, 22, 20, 18, 21]
+        @test fit_v("Poisson", 3, y2) > -104.7180
+        @test fit_v("Poisson", 4, repeat([10, 8]; inner = 40)) > -9.8380
+        # order 2: the first stage of the run from the persistent start ends above the first fit (-71.2335)
+        y3 = [4, 4, 4, 4, 3, 4, 3, 4, 4, 3, 5, 5, 3, 5, 4, 4, 5, 4, 4, 4, 5, 5, 4, 4, 5, 4, 5, 6, 4, 7, 4, 6, 4, 5, 5, 5, 6, 7, 6, 5,
+            5, 5, 7, 6, 10, 6, 7, 7, 5, 8]
+        @test fit_v("Poisson", 2, y3) > -70.8389
+        # orders 1 and 2, series that grow steadily or repeat: the run from the centre finds the best maximum (the last two
+        # end certified at -21.10 and -218.82 without it)
+        @test fit_v("GP", 2, repeat(0:9; inner = 5)) > -24.07
+        @test fit_v("Poisson", 2, repeat(0:7; inner = 3)) > -14.87
+        @test fit_v("Poisson", 2, vcat(repeat(0:4; inner = 5), fill(5, 4), 6)) > -15.25
+        @test fit_v("GP", 1, repeat([2, 3, 2, 3, 3], 30)) > -193.59
+        # large counts whose mean is far above them next to the unit root
+        @test fit_v("GP", 1, cumsum(repeat([1, 2, 0, 3, 1, 2, 2, 1, 3, 1], 10))) > -140.2980
+        # small rates next to the unit root; runs of the Newton method that end above their start or stop with an error
+        t = 1:25
+        y4 = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 7, 7, 8, 8]
+        @test fit_v("GP", 2, y4, hcat(ones(25), t ./ 25, cos.(2pi / 7 .* t))) > -17.20
+        y5 = [123, 122, 125, 122, 127, 125, 129, 127, 128, 126, 127, 132, 121, 129, 129, 126, 125, 122, 117, 120, 119, 116, 113,
+            113, 113]
+        @test fit_v("GP", 2, y5, hcat(ones(25), t .> 12.5)) > -53.3
+        y6 = [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6,
+            6, 7, 6, 7, 7, 7, 7, 8, 8, 8, 8]
+        @test fit_v("Poisson", 2, y6, hcat(ones(50), 1:50 .> 25), "identity") > -25.30
+        # order 3 without a certificate: the run is repeated with L-BFGS-B (else -16.37)
+        @test fit_v("GP", 3, vcat([3, 2, 2, 4, 3, 2, 2, 3, 1, 2, 2, 2, 2], zeros(Int, 12)), hcat(ones(25), 1995 .+ (0:24) ./ 12),
+            "identity") > -15.62
+    end
+
+    @testset "next to the unit root the estimate keeps the bound of sum(alpha)" begin
+        y = [2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 5, 6, 6, 7, 7]
+        f = cocoReg("Poisson", 2, y)
+        @test 1 - sum(f["parameter"][2:4]) >= 1e-8 * (1 - 1e-6)
+        @test -13 * compute_scores(f)["logarithmic_score"] ≈ f["log_likelihood"] rtol = 1e-6
+    end
+
+    @testset "the fit does not go on after an interrupt" begin
+        # (errors of a run are caught, so that the others can go on)
+        @test_throws InterruptException try
+            throw(InterruptException())
+        catch err
+            Coconots.ho_caught(err)
+        end
+        @test Coconots.ho_interrupted(CompositeException([ErrorException("a"), InterruptException()]))
+        @test !Coconots.ho_interrupted(CompositeException([ErrorException("a")]))
     end
 
     @testset "orders 3 and 4: nearly deterministic series" begin

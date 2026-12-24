@@ -48,7 +48,8 @@ function fit_covariate_start(y, X::Matrix{Float64}, link::AbstractString, scale:
                 X \ (lambda .+ log.(-expm1.(-lambda)))
             end
         end
-    catch
+    catch err
+        ho_interrupted(err) && rethrow()
         nothing
     end
     (beta === nothing || length(beta) != length(fallback) || !all(isfinite, beta) || any(<=(b_beta), beta)) &&
@@ -62,16 +63,17 @@ function fit_covariate_start(y, X::Matrix{Float64}, link::AbstractString, scale:
 end
 
 """
-    ho_start(y, p, gp, X, link, b_beta; shrink = 1, persistent = false, top = false)
+    ho_start(y, p, gp, X, link, b_beta; shrink = 1, persistent = false, top = false, centre = false)
 
 Moment-based starting values (natural parameters, layout of the par of the R fit): eta and the marginal mean from the sample
 mean and variance, the coefficients of the single-lag sets from the sample autocorrelations at lags 1..p, 0.01 on
 all other sets (rescaled and halved until the derived rates are positive), and for covariates the GLM-based beta
 (rescaled to the innovation rate). top: 0.3 on the largest lag set, eta 0.2; persistent: mass on the single-lag
-sets, sum(alpha) = 0.98 (reduced until the rates are positive).
+sets, sum(alpha) = 0.98 (reduced until the rates are positive); centre: all fractions u_T = 1/2.
 """
 function ho_start(y::AbstractVector{<:Real}, p::Int, gp::Bool, X::Union{Nothing, Matrix{Float64}},
-        link::AbstractString, b_beta::Real; shrink::Real = 1.0, persistent::Bool = false, top::Bool = false)
+        link::AbstractString, b_beta::Real; shrink::Real = 1.0, persistent::Bool = false, top::Bool = false,
+        centre::Bool = false)
     ybar = mean(y)
     v = var(y)
     eta = 0.0
@@ -105,6 +107,8 @@ function ho_start(y::AbstractVector{<:Real}, p::Int, gp::Bool, X::Union{Nothing,
             tot *= 0.9
         end
         alpha .*= tot
+    elseif centre
+        alpha = ho_box_to_nat(fill(0.5, length(ls)), p, false, true)
     else
         sum(alpha) > 0.9 && (alpha .*= 0.9 / sum(alpha))
         alpha .*= shrink
@@ -179,14 +183,22 @@ struct HOCon
     nbase::Int
 end
 
-struct HORun
+struct HORun                  # end of the Newton method; value: that of the natural parameters also for a run in xi
     par::Vector{Float64}
-    derivs::Union{Nothing, HOEval}
     status::Symbol
     active::Vector{Int}
     value::Float64
     xi::Bool
     con::HOCon
+end
+
+struct HOEstimate             # a run as an estimate: admissible natural parameters pars with their derivatives fit
+    pars::Vector{Float64}
+    fit::HOEval
+    status::Symbol
+    act::Vector{Int}
+    con::HOCon
+    xi::Bool
 end
 
 struct HOMemo
@@ -206,7 +218,6 @@ mutable struct HOFitCtx
     kink_A::Matrix{Float64}   # rows x_t' beta >= 1e-9 (identity, relu link), no rows otherwise
     kink_b::Vector{Float64}
     sumrow::Vector{Int}
-    murow::Vector{Int}
     cost::Float64
     ui::Matrix{Float64}
     ci::Vector{Float64}
@@ -226,14 +237,24 @@ function ho_memo_eval(ctx::HOFitCtx, q::AbstractVector{<:Real}, kind::Symbol, le
     return r
 end
 
-function ho_try_value(ctx::HOFitCtx, q, kind::Symbol)   # value or Inf (a failed evaluation counts as Inf)
-    v = try   # (orders 3 and 4: the derivatives cost little more and are needed next)
-        ho_memo_eval(ctx, q, kind, ctx.sp.p > 2 && kind !== :box ? 2 : 0).value
-    catch
-        HO_FIT_RETHROW[] && rethrow()
-        NaN
+# evaluation at which a fit can go on: all finite and not below 0 by more than rounding (a probability above 1)
+function ho_usable(r)
+    return r !== nothing && isfinite(r.value) && r.value > -1e-8 && (r.gradient === nothing || all(isfinite, r.gradient)) &&
+           (r.hessian === nothing || all(isfinite, r.hessian))
+end
+
+# value for the line searches, Inf if not usable (a failed evaluation counts as Inf)
+function ho_try_value(ctx::HOFitCtx, q, kind::Symbol)
+    # orders 3 and 4: the derivatives cost little more, are needed next and have to be finite too; else only the value counts,
+    # also if the memo has derivatives of the point
+    level = ctx.sp.p > 2 && kind !== :box ? 2 : 0
+    r = try
+        ho_memo_eval(ctx, q, kind, level)
+    catch err
+        ho_caught(err)
+        return Inf
     end
-    return isfinite(v) ? v : Inf
+    return ho_usable(level == 0 ? HOEval(r.value, nothing, nothing) : r) ? r.value : Inf
 end
 
 # coordinates xi of the unit root: the stationary mean lambda / (1 - sum(alpha)) in place of lambda (no covariates),
@@ -309,8 +330,8 @@ function ho_polish(ctx::HOFitCtx, q0::Vector{Float64}, ui::Matrix{Float64}, ci::
         feasible(q) || return (penalty, g)
         r = try
             ho_memo_eval(ctx, q, :box, 1)
-        catch
-            HO_FIT_RETHROW[] && rethrow()
+        catch err
+            ho_caught(err)
             nothing
         end
         (r === nothing || !isfinite(r.value)) && return (penalty, g)
@@ -326,8 +347,8 @@ function ho_polish(ctx::HOFitCtx, q0::Vector{Float64}, ui::Matrix{Float64}, ci::
             lbfgsb(fg, start; m = lmm, lb = lower, ub = upper, factr = 1e5, pgtol = 0.0, maxiter = maxit,
                 maxfun = typemax(Int32), iprint = -1)
         end
-    catch
-        HO_FIT_RETHROW[] && rethrow()
+    catch err
+        ho_caught(err)
         nothing
     end
     res === nothing && return orig
@@ -337,19 +358,14 @@ function ho_polish(ctx::HOFitCtx, q0::Vector{Float64}, ui::Matrix{Float64}, ci::
     return isfinite(v) && v < val0 ? (p, v) : orig
 end
 
-# the constraints in xi: with the margins 1 - sum(alpha) >= 1e-8 and mu >= 1e-8
-ho_b_xi(ctx::HOFitCtx, b::Vector{Float64}) = [i in ctx.sumrow || i in ctx.murow ? b[i] - 1e-8 : b[i] for i in eachindex(b)]
-
-# one Newton run in the natural parameters or in xi
+# one Newton run in the natural parameters or in xi (nothing: failed or no finite value)
 function ho_run(ctx::HOFitCtx, cn::HOCon, x0::Vector{Float64}, xi::Bool; maxit::Int = (!xi && ctx.use_xi) ? 15 : 40)
-    cn2 = HOCon(cn.A, xi ? ho_b_xi(ctx, cn.b) : cn.b, cn.kink, cn.nbase)
     kind = xi ? :mean : :nat
-    fh = par -> ho_memo_eval(ctx, par, kind, 2)
-    fv = par -> ho_try_value(ctx, par, kind)
     r = try
-        ho_newton(fh, fv, x0, cn2.A, cn2.b; maxit = maxit, project0 = ctx.cost > 5000)
-    catch
-        HO_FIT_RETHROW[] && rethrow()
+        ho_newton(par -> ho_memo_eval(ctx, par, kind, 2), par -> ho_try_value(ctx, par, kind), x0, cn.A, cn.b;
+            maxit = maxit, project0 = ctx.cost > 5000)
+    catch err
+        ho_caught(err)
         nothing
     end
     r === nothing && return nothing
@@ -359,30 +375,102 @@ function ho_run(ctx::HOFitCtx, cn::HOCon, x0::Vector{Float64}, xi::Bool; maxit::
     if xi && X !== nothing && ctx.sp.link == "relu" && any(<=(0), X[(ctx.sp.p + 1):end, :] * r.par[ctx.ib])
         return ho_run(ctx, cn, ho_xi_to_nat(ctx, r.par), false; maxit = 40)
     end
-    return HORun(r.par, r.derivs, r.status, r.active, fv(r.par), xi, cn2)
+    v = ho_try_value(ctx, xi ? ho_xi_to_nat(ctx, r.par) : r.par, :nat)
+    return isfinite(v) ? HORun(r.par, r.status, r.active, v, xi, cn) : nothing
 end
 
-function ho_xi_valid(ctx::HOFitCtx, nx::Union{Nothing, HORun})
-    nx === nothing && return false
-    return isfinite(nx.value) && (!nx.xi || isfinite(ho_try_value(ctx, ho_xi_to_nat(ctx, nx.par), :nat)))
+# The better of two runs (nothing: failed): the one with the lower value, a certified one if the values agree to the
+# accuracy of the certificate (Newton decrement 1e-6)
+ho_run_value(a::HORun) = a.value
+ho_run_value(a::HOEstimate) = a.fit.value
+function ho_pick(a, b)
+    (a === nothing || b === nothing) && return a === nothing ? b : a
+    va, vb = ho_run_value(a), ho_run_value(b)
+    tol = max(1e-6, 1e-8 * abs(vb))
+    return vb < va - tol || (b.status == :ok && a.status != :ok && vb <= va + tol) ? b : a
 end
 
-# one run: a first stage, then the active-set Newton method (ho_newton) in the natural parameters and, if that gives no
-# certificate, in the coordinates xi. First stage at orders 1 and 2: L-BFGS-B on the box coordinates; at orders 3 and 4,
-# where one table gives value, gradient and Hessian: Newton's method from the start (ho_sqp), in xi if available, which
-# takes fewer steps and misses fewer maxima than in the natural parameters. nothing if the first stage does not end
-# below gate.
-function ho_fit_from(ctx::HOFitCtx, q0::Vector{Float64}; maxit::Int = 1000, gate::Float64 = Inf,
-        xi_first::Bool = false)
+# a step towards the coefficients at the centre of the box, an interior point: it raises every rate that is 0 or negative
+function ho_inwards(ctx::HOFitCtx, x::Vector{Float64}, e::Float64)
+    sp = ctx.sp
+    centre = ho_box_to_nat(fill(0.5, length(x)), sp.p, sp.gp, sp.X !== nothing)[ctx.ia]
+    x = copy(x)
+    x[ctx.ia] .+= e .* (centre .- x[ctx.ia])
+    return x
+end
+
+"""
+    ho_estimate(ctx, nt)
+
+The end of a run as an estimate, an exactly admissible point in the natural parameters with its derivatives; nothing if the
+likelihood cannot be evaluated there. First choice: the end point projected onto the face of the active rows and of the rows
+violated there (the active-set steps leave slacks of order 1e-9), with the coefficients at an active single-coordinate bound
+exactly on it. Port of finish() of cocoReg_ho.
+"""
+function ho_estimate(ctx::HOFitCtx, nt::HORun)
+    con, ia = nt.con, ctx.ia
+    pars = copy(nt.par)
+    act = copy(nt.active)
+    for _ in 1:5   # (ho_check_par accepts -1e-12: projecting rows with rounding-level slack moves the point by O(1) in the likelihood near the unit root)
+        act = unique(vcat(act, findall(<(-1e-12), con.A * pars .+ con.b)))
+        isempty(act) && break
+        AW = con.A[act, :]
+        Q1 = fit_face_basis(AW).Q1
+        pars = pars .+ fit_move_onto(AW, Q1, -(AW * pars .+ con.b[act]))
+    end
+    single = [j for j in axes(con.A, 1) if count(!=(0), con.A[j, :]) == 1]
+    function bounds(x, act)   # simple bounds exactly (also those violated by rounding only)
+        x = copy(x)
+        for j in intersect(union(act, findall(<(0), con.A * x .+ con.b)), single)
+            i = findfirst(!=(0), con.A[j, :])
+            x[i] = -con.b[j] / con.A[j, i]
+        end
+        return x
+    end
+    ra = [j for j in axes(con.A, 1) if any(!=(0), con.A[j, ia]) && !(j in ctx.sumrow)]
+    low(x) = minimum(con.A[ra, :] * x .+ con.b[ra])
+    # rates that are still negative: a step of that order towards an interior point
+    inside(x) = low(x) >= -1e-12 ? x : ho_inwards(ctx, x, low(x) / (low(x) - low(ho_inwards(ctx, x, 1.0))))
+    # Next to the unit root, and where active rows contradict each other (a vertex with 1 - sum(alpha) = 1e-8), the
+    # projection can cost likelihood: then the end point itself, if it is better.
+    tol = 1e-6 * max(1, abs(nt.value))
+    best = nothing
+    for x0 in (inside(bounds(pars, act)), inside(bounds(nt.par, Int[])))
+        x = nt.xi ? ho_xi_to_nat(ctx, x0) : x0
+        # (cost > 5000: after the projection at the start of the method the one here changes the point by rounding only, and
+        # the derivatives of the end point are those of the estimate)
+        same = !nt.xi && ctx.cost > 5000 && all(abs.(x .- nt.par) .<= 1e-14 .* max.(1, abs.(nt.par)))
+        r = try
+            ho_memo_eval(ctx, same ? nt.par : x, :nat, 2)
+        catch err
+            ho_caught(err)
+            nothing
+        end
+        r !== nothing && ho_lambda_ok(ctx, x) && isfinite(r.value) && r.value > -1e-8 &&
+            (best === nothing || r.value < best[2].value) && (best = (x, r))
+        best !== nothing && best[2].value <= nt.value + tol && break
+    end
+    best === nothing && return nothing
+    status = nt.status == :ok && best[2].value > nt.value + tol ? :no_decrease : nt.status   # (the certificate is that of another point)
+    return HOEstimate(best[1], best[2], status, act, con, nt.xi)
+end
+
+"""
+    ho_run_from(ctx, q0, newton; maxit, xi_first)
+
+One run from the box coordinates q0: a first stage, then the active-set Newton method (ho_newton) in the natural parameters
+and, if that gives no certificate, in the coordinates xi. First stage: Newton's method from the start (ho_sqp), in xi if
+available, or L-BFGS-B on the box coordinates. Returns a HOEstimate, or nothing if no point can be evaluated.
+"""
+function ho_run_from(ctx::HOFitCtx, q0::Vector{Float64}, newton::Bool; maxit::Int = 1000, xi_first::Bool = false)
     sp = ctx.sp
     cov = sp.X !== nothing
     nat_s = ho_box_to_nat(q0, sp.p, sp.gp, cov)
     cn = ho_con_with(ctx, nat_s)
-    if sp.p > 2
+    if newton
         xi_s = ctx.use_xi ? ho_nat_to_xi(ctx, nat_s) : nothing
         nat1 = xi_s === nothing ? ho_sqp(x -> ho_memo_eval(ctx, x, :nat, 2), nat_s, cn.A, cn.b) :
-               ho_xi_to_nat(ctx, ho_sqp(x -> ho_memo_eval(ctx, x, :mean, 2), xi_s, cn.A, ho_b_xi(ctx, cn.b)))
-        ho_try_value(ctx, nat1, :nat) < gate || return nothing
+               ho_xi_to_nat(ctx, ho_sqp(x -> ho_memo_eval(ctx, x, :mean, 2), xi_s, cn.A, cn.b))
     else
         opt = ho_polish(ctx, q0, ctx.ui, ctx.ci; maxit = maxit)
         if cn.kink
@@ -392,65 +480,69 @@ function ho_fit_from(ctx::HOFitCtx, q0::Vector{Float64}; maxit::Int = 1000, gate
                 opt = ho_polish(ctx, q0, vcat(ctx.ui, cn.A[kr, :]), vcat(ctx.ci, -cn.b[kr]); maxit = maxit)
             end
         end
-        opt[2] < gate || return nothing
         nat1 = ho_box_to_nat(opt[1], sp.p, sp.gp, cov)
     end
+    # where the likelihood is 0 in the natural parameters (rates that the differences of the coefficients do not resolve next to
+    # the unit root): steps towards the centre until it is not
+    for e in (1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6)
+        isinf(ho_try_value(ctx, nat1, :nat)) && (nat1 = ho_inwards(ctx, nat1, e))
+    end
+    # The natural parameters are singular at the unit root: start in xi when the first stage ends next to it. A run that ends
+    # above its start is not taken.
+    nt1 = HORun(nat1, :no_decrease, Int[], ho_try_value(ctx, nat1, :nat), false, cn)
     xi1 = ctx.use_xi ? ho_nat_to_xi(ctx, nat1) : nothing
     near = xi1 !== nothing && (xi_first || 1 - sum(nat1[ctx.ia]) < 1e-4)
-    nt = ho_run(ctx, cn, xi1 !== nothing && near ? xi1 : nat1, near)
-    if near && !ho_xi_valid(ctx, nt)
-        near = false
-        nt = ho_run(ctx, cn, nat1, false)
-    end
-    if nt === nothing
-        nt = HORun(nat1, nothing, :no_decrease, Int[], ho_try_value(ctx, nat1, :nat), false, cn)
-    end
-    if nt.status != :ok && !near && xi1 !== nothing
-        nx = ho_run(ctx, cn, xi1, true)
-        if ho_xi_valid(ctx, nx) && (nx.value < nt.value - 1e-10 * abs(nt.value) ||
-            (nx.status == :ok && nx.value <= nt.value + 1e-8 * abs(nt.value)))
-            nt = nx
-        end
-    end
+    nt = ho_pick(near ? ho_run(ctx, cn, xi1::Vector{Float64}, true) : nothing, nt1)
+    nt === nt1 && (nt = ho_pick(ho_run(ctx, cn, nat1, false), nt1))
+    nt.status != :ok && !near && xi1 !== nothing && (nt = ho_pick(nt, ho_run(ctx, cn, xi1, true)))
     # relu: the rows x_t' beta >= 0 restrict the fit to the region where the link is the identity; if some of
     # them are active, continue without them (the likelihood is continuous at the kink)
-    if cn.kink && sp.link == "relu" && !isempty(nt.active) && any(>(cn.nbase), nt.active)
+    if cn.kink && sp.link == "relu" && any(>(cn.nbase), nt.active)
         n2 = ho_run(ctx, HOCon(ctx.con.A, ctx.con.b, false, length(ctx.con.b)), nt.par, nt.xi; maxit = 40)
-        if n2 !== nothing && isfinite(n2.value) && n2.value < nt.value - 1e-8 * abs(nt.value)
-            nt = n2
-        end
+        n2 !== nothing && n2.value < nt.value - 1e-8 * abs(nt.value) && (nt = n2)
     end
-    return nt
+    return ho_estimate(ctx, nt)
 end
 
-ho_better(a::HORun, b::HORun) = (tol = 1e-8 * abs(b.value);
-    a.value < b.value - tol || (a.status == :ok && b.status != :ok && a.value <= b.value + tol))
+# Orders 3 and 4: the Newton stage takes far fewer steps than L-BFGS-B, but works on the coefficients, which are singular
+# where several component rates are 0 (series that hardly vary). Without a certificate the run is repeated with L-BFGS-B on
+# the box coordinates, which are regular there (an extra run only if it ends below gate, the value so far).
+function ho_fit_from(ctx::HOFitCtx, q0::Vector{Float64}; maxit::Int = 1000, gate::Float64 = Inf, xi_first::Bool = false)
+    run(newton) = try
+        ho_run_from(ctx, q0, newton; maxit = maxit, xi_first = xi_first)
+    catch err
+        ho_caught(err)
+        nothing
+    end
+    ctx.sp.p <= 2 && return run(false)
+    nt = run(true)
+    if nt === nothing
+        isfinite(gate) && return nothing
+    elseif nt.status == :ok || (isfinite(gate) && !(nt.fit.value < gate))
+        return nt
+    end
+    return ho_pick(nt, run(false))
+end
 
 # (restarts continue in xi at once: they follow a failed or doubtful first run)
 function ho_run_start(ctx::HOFitCtx, nat1::Union{Nothing, Vector{Float64}}; maxit::Int = 1000, gate::Float64 = Inf)
     (nat1 === nothing || !ho_lambda_ok(ctx, nat1)) && return nothing
     sp = ctx.sp
-    q1 = try
-        ho_nat_to_box(nat1, sp.p, sp.gp, sp.X !== nothing)
-    catch
-        HO_FIT_RETHROW[] && rethrow()
+    try
+        q1 = ho_nat_to_box(nat1, sp.p, sp.gp, sp.X !== nothing)
+        isfinite(ho_try_value(ctx, q1, :box)) || return nothing
+        return ho_fit_from(ctx, q1; maxit = maxit, gate = gate, xi_first = true)
+    catch err
+        ho_caught(err)
         return nothing
     end
-    isfinite(ho_try_value(ctx, q1, :box)) || return nothing
-    nt1 = try
-        ho_fit_from(ctx, q1; maxit = maxit, gate = gate, xi_first = true)
-    catch
-        HO_FIT_RETHROW[] && rethrow()
-        nothing
-    end
-    return nt1 === nothing || !isfinite(nt1.value) ? nothing : nt1
 end
 
 function ho_start_or_nothing(args...; kwargs...)
     try
         return ho_start(args...; kwargs...)
-    catch
-        HO_FIT_RETHROW[] && rethrow()
+    catch err
+        ho_caught(err)
         return nothing
     end
 end
@@ -556,9 +648,12 @@ function ho_fit_impl(type::AbstractString, order::Integer, data::AbstractVector{
     end
     sumrow = [i for i in axes(con.A, 1) if con.b[i] == 1 && all(==(-1), con.A[i, ia]) && count(!=(0), con.A[i, :]) == length(ia)]
     murow = cov ? Int[] : [i for i in axes(con.A, 1) if con.A[i, 1] == 1 && count(!=(0), con.A[i, :]) == 1]
+    # 1 - sum(alpha) >= 1e-8 and lambda >= 1e-8, as in the box coordinates (the likelihood is singular or not defined at 0)
+    con.b[sumrow] .= 1 - 1e-8
+    con.b[murow] .= -1e-8
     cost = mean(reduce((a, b) -> a .* b, [Float64.(y[(1 + j):(length(y) - p + j)] .+ 1) for j in 0:(p - 1)]))
     ctx = HOFitCtx(sp, Dict{Symbol, Vector{HOMemo}}(), ia, ib, one, use_xi, HOCon(con.A, con.b, false, length(con.b)),
-        kink_A, kink_b, sumrow, murow, cost, ui, ci)
+        kink_A, kink_b, sumrow, cost, ui, ci)
 
     nat0 = if start === nothing
         ho_start(y, p, gp, X, sp.link, b_beta)
@@ -577,27 +672,25 @@ function ho_fit_impl(type::AbstractString, order::Integer, data::AbstractVector{
     isfinite(ho_memo_eval(ctx, q0, :box, 0).value) || throw(ErrorException("The likelihood is not finite at the starting values"))
 
     nt = ho_fit_from(ctx, q0)
-    nt === nothing && throw(ErrorException("The fit did not finish"))
-    # further runs from other starting values (only when the tables are small, see R/cocoReg_ho.R): the result with
-    # the lowest value is kept (a certified one if the values agree to 1e-8)
+    # further runs from other starting values (only when the tables are small, see R/cocoReg_ho.R): the best result is
+    # kept (ho_pick)
     if start === nothing && cost <= 5000
-        if nt.status != :ok
-            for shrink in (0.5, 0.1)
-                nt1 = ho_run_start(ctx, ho_start_or_nothing(y, p, gp, X, sp.link, b_beta; shrink = shrink))
-                nt1 !== nothing && ho_better(nt1, nt) && (nt = nt1)
-                nt.status == :ok && break
-            end
+        extra(nt; gate = Inf, maxit = 1000, kw...) =
+            ho_pick(nt, ho_run_start(ctx, ho_start_or_nothing(y, p, gp, X, sp.link, b_beta; kw...); maxit = maxit, gate = gate))
+        sofar(nt) = nt === nothing ? Inf : nt.fit.value
+        persistent(nt) = p > 2 || (nt !== nothing && sum(nt.pars[ia]) >= 0.75)
+        if persistent(nt) || nt === nothing || nt.status != :ok || any(<=(1e-8), nt.pars[ia])
+            nt = extra(nt; centre = true, gate = sofar(nt))
         end
-        if p > 2 || sum(nt.par[ia]) >= 0.75
-            nt1 = ho_run_start(ctx, ho_start_or_nothing(y, p, gp, X, sp.link, b_beta; persistent = true);
-                maxit = 200, gate = nt.value - 1e-6 * abs(nt.value))
-            nt1 !== nothing && ho_better(nt1, nt) && (nt = nt1)
+        for shrink in (0.5, 0.1)
+            (nt === nothing || nt.status != :ok) && (nt = extra(nt; shrink = shrink))
         end
-        if p == 2 && nt.par[ia[nU]] <= 1e-8
-            nt1 = ho_run_start(ctx, ho_start_or_nothing(y, p, gp, X, sp.link, b_beta; top = true))
-            nt1 !== nothing && ho_better(nt1, nt) && (nt = nt1)
-        end
+        persistent(nt) && (nt = extra(nt; persistent = true, maxit = 200, gate = sofar(nt)))
+        p == 2 && nt !== nothing && nt.pars[ia[nU]] <= 1e-8 && (nt = extra(nt; top = true))
     end
+    nt === nothing && throw(ErrorException("No run of the fit ended at a finite likelihood" * (cov ?
+        " and innovation rates lambda_t = link(x_t' beta) that are positive at every t; the model may not be " *
+        "estimable with these covariates and link function" : "")))
     return ho_finish(ctx, nt, names, type, p, link, t_start)
 end
 
@@ -616,7 +709,7 @@ function ho_fit(type::AbstractString, order::Integer, data::AbstractVector{<:Rea
 end
 
 # estimate, derivatives, standard errors and warnings from the best run
-function ho_finish(ctx::HOFitCtx, nt::HORun, names::Vector{String}, type::String, p::Int, link::AbstractString,
+function ho_finish(ctx::HOFitCtx, nt::HOEstimate, names::Vector{String}, type::String, p::Int, link::AbstractString,
         t_start::Float64)
     sp = ctx.sp
     cov = sp.X !== nothing
@@ -629,106 +722,25 @@ function ho_finish(ctx::HOFitCtx, nt::HORun, names::Vector{String}, type::String
                      "Hessian and Newton decrement, in the natural parameters) failed " *
                      "($(HO_STATUS_TEXT[nt.status])); the estimate may not be a local maximum of the likelihood.")
     end
-    # exactly admissible estimate: project onto the face of the active rows and of the rows violated at the Newton
-    # point, then put coefficients with an active single-coordinate bound exactly on it
-    pars = copy(nt.par)
-    act = copy(nt.active)
-    for _ in 1:5
-        act = unique(vcat(act, findall(<(-1e-12), con.A * pars .+ con.b)))
-        AW = con.A[act, :]
-        isempty(act) && break
-        Q1 = fit_face_basis(AW).Q1
-        pars = pars .+ fit_move_onto(AW, Q1, -(AW * pars .+ con.b[act]))
-    end
-    single = [j for j in axes(con.A, 1) if count(!=(0), con.A[j, :]) == 1]
-    function bounds(x, act)   # simple bounds exactly (also those violated by rounding only)
-        x = copy(x)
-        for j in intersect(union(act, findall(<(0), con.A * x .+ con.b)), single)
-            i = findfirst(!=(0), con.A[j, :])
-            x[i] = -con.b[j] / con.A[j, i]
-        end
-        return x
-    end
-    pars = bounds(pars, act)
-    # active rows that contradict each other (a vertex next to the unit root, where 1 - sum(alpha) >= 1e-8 counts as
-    # active): the projection spreads the contradiction over the component rates; the point of the method is kept then
-    ra = [j for j in axes(con.A, 1) if any(!=(0), con.A[j, ia]) && !(j in ctx.sumrow)]
-    low(x) = minimum(con.A[ra, :] * x .+ con.b[ra])
-    function inside(x)   # (the active-set steps can leave 1e-9: a step of that order towards an interior point)
-        low(x) >= -1e-12 && return copy(x)
-        mid = copy(x)
-        mid[ia] = ho_box_to_nat(fill(0.5, length(x)), p, gp, cov)[ia]
-        return x .+ low(x) / (low(x) - low(mid)) .* (mid .- x)
-    end
-    pars = inside(low(pars) < min(-1e-12, low(nt.par)) ? nt.par : pars)
-    sum(pars[ia]) > 1 && (pars[ia] ./= sum(pars[ia]))
+    pars, fit_nat, act = nt.pars, nt.fit, nt.act
     fit_xi = nothing
-    xi = Float64[]
-    if nt.xi   # back to the natural parameters (sum(alpha) at most 1 - 1e-8 away from the unit root)
-        pars = ho_xi_to_nat(ctx, pars)
-        fit_nat = try
-            ho_memo_eval(ctx, pars, :nat, 2)
-        catch
-            HO_FIT_RETHROW[] && rethrow()
+    xi = nt.xi ? ho_nat_to_xi(ctx, pars) : nothing
+    if xi !== nothing
+        fit_xi = try
+            ho_memo_eval(ctx, xi, :mean, 2)
+        catch err
+            ho_caught(err)
             nothing
         end
-        xi_v = ho_nat_to_xi(ctx, pars)
-        if xi_v !== nothing
-            xi = xi_v
-            fit_xi = try
-                ho_memo_eval(ctx, xi, :mean, 2)
-            catch
-                HO_FIT_RETHROW[] && rethrow()
-                nothing
-            end
-        end
-        if fit_nat === nothing || !isfinite(fit_nat.value) || fit_xi === nothing
-            throw(ErrorException("The fit at the unit root could not be evaluated in the natural parameters"))
-        end
-    else
-        fit_nat = nt.derivs
-        # (the derivatives of the Newton method are those of the estimate if the point is the same; after the
-        # projection at the start of the method (cost > 5000) the final projection changes it by rounding only)
-        tolpt = ctx.cost > 5000 ? 1e-14 : 0.0
-        if fit_nat === nothing || any(abs.(pars .- nt.par) .> tolpt .* max.(1, abs.(nt.par)))
-            fit_nat = try
-                ho_memo_eval(ctx, pars, :nat, 2)
-            catch
-                HO_FIT_RETHROW[] && rethrow()
-                nothing
-            end
-            if fit_nat === nothing || !(fit_nat.value <= nt.value + 1e-6 * max(1, abs(nt.value)))
-                # next to the unit root the projection can cost likelihood: keep the Newton point if it is better
-                newton = inside(bounds(nt.par, Int[]))
-                none = fit_nat === nothing || !isfinite(fit_nat.value)
-                d = nt.derivs
-                if d === nothing || newton != nt.par
-                    d = try
-                        ho_memo_eval(ctx, newton, :nat, 2)
-                    catch
-                        (none || HO_FIT_RETHROW[]) && rethrow()
-                        nothing
-                    end
-                end
-                if none || (d !== nothing && d.value < fit_nat.value)
-                    pars = newton
-                    fit_nat = d
-                end
-            end
-        end
+        ho_usable(fit_xi) || (fit_xi = nothing)
     end
-    pars[ia] = clamp.(pars[ia], 0, 1)   # (the Newton point kept above can have a coefficient at -1e-15)
-    sum(pars[ia]) > 1 && (pars[ia] ./= sum(pars[ia]))
     # the estimate lies in the admissible set that every consumer checks
     oo = cov ? 0 : 1
     ho_check_par(pars[oo .+ (1:nU)], gp ? pars[oo + nU + 1] : 0.0, gp, p, cov ? nothing : pars[1])
-    ho_lambda_ok(ctx, pars) || throw(ErrorException("The estimate has an innovation rate lambda_t = " *
-        "link(x_t' beta) that is not positive at some t; the model is not estimable with these covariates and " *
-        "link function."))
 
     hes = fit_nat.hessian::Matrix{Float64}
     AWf = con.A[act, :]
-    if fit_xi === nothing
+    if fit_xi === nothing || xi === nothing
         vc = ho_face_vcov(hes, AWf)
     else
         # covariance in the coordinates xi (regular at the unit root), mapped to the natural parameters by the delta
