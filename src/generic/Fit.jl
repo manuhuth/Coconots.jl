@@ -1,7 +1,7 @@
-# Generic fit of the order 1-4 models (port of cocoReg_ho.R): box coordinates, L-BFGS-B (LBFGSB.jl) in the
-# box, active-set Newton method (Newton.jl) in the natural parameters or, next to the unit root, in the
-# coordinates xi with the stationary mean, face standard errors, extra runs. Internal: the exported cocoReg
-# calls ho_fit. Parameters are in the layout of R's the par of the R fit (lambda first):
+# Generic fit of the order 1-4 models (port of cocoReg_ho.R): L-BFGS-B (LBFGSB.jl) in the box coordinates (orders 1
+# and 2) or Newton's method from the start (orders 3 and 4, ho_sqp), active-set Newton method (Newton.jl) in the natural
+# parameters or, next to the unit root, in the coordinates xi with the stationary mean, face standard errors, extra
+# runs. Internal: the exported cocoReg calls ho_fit. Parameters are in the layout of R's the par of the R fit (lambda first):
 #   [lambda (no covariates)] alpha [eta (GP)] [beta (covariates)].
 # NaN stands for R's NA (standard errors of coefficients pinned by active constraints).
 
@@ -123,11 +123,11 @@ function ho_box_to_nat(z::AbstractVector{<:Real}, p::Int, gp::Bool, cov::Bool)
 end
 
 # ---------------------------------------------------------------------------------------------------------
-# likelihood and derivatives (adjoint ho_eval behind ho_fit_eval; ForwardDiff of ho_fit_nll is the test reference)
+# likelihood and derivatives (ho_eval behind ho_fit_eval; ForwardDiff of ho_fit_nll is the test reference)
 
 struct HOFitSpec
     prob::HOProblem
-    eng::HOEngine   # table structures of the adjoint evaluation; one per fit, not shared between concurrent fits
+    eng::HOEngine   # table structures of the evaluation; one per fit, not shared between concurrent fits
     p::Int
     gp::Bool
     X::Union{Nothing, Matrix{Float64}}
@@ -277,7 +277,7 @@ end
     ho_fit_eval(spec, q, kind, level)
 
 Value (level 0), value and gradient (1) or value, gradient and Hessian (2) of the negative log-likelihood as a
-HOEval, by the adjoint of Adjoint.jl (ho_eval) in the natural (:nat) and mean (:mean) coordinates. In the box
+HOEval, by ho_eval in the natural (:nat) and mean (:mean) coordinates. In the box
 coordinates (:box) the derivatives follow by the chain rule through the box-to-natural map, as eval_b in the R
 fit. Value infinite: zero gradient.
 """
@@ -315,21 +315,22 @@ end
 """
     ho_fit_check_mem(spec)
 
-Early error if the tables of one Hessian pass (dual numbers, twice the size of the values) do not fit the memory limit
-(HO_MEM_LIMIT, 8 GB or 40 percent of the RAM during a fit), as the check at the start of the R fit: the layouts of the
-engine are built here, so that a fit above the limit ends in seconds.
+Early error if the tables of an evaluation do not fit the memory limit (HO_MEM_LIMIT, 8 GB or 40 percent of the RAM
+during a fit), as the check at the start of the R fit: the layouts of the engine are built here, so that a fit above the
+limit ends in seconds.
 """
 function ho_fit_check_mem(sp::HOFitSpec)
     eng = sp.eng
+    ho_direct(sp.p, sp.gp, sp.X !== nothing) && return nothing
     Ke = sp.gp ? max(sp.prob.K, 1) : 1
     if sp.X === nothing
         ho_ensure_shared!(eng, Ke)
         L1, L0 = eng.L1, eng.L0
-        ho_check_limit(ho_layout_bytes(L1) + ho_layout_bytes(L0) + 16.0 * (L1.ncells + L0.ncells) + 1e6, sp.p)
-    elseif sp.p > 1
+        ho_check_limit(ho_layout_bytes(L1) + ho_layout_bytes(L0) + 8.0 * (L1.ncells + L0.ncells) + 1e7, sp.p)
+    else
         ho_ensure_windows!(eng, Ke)
         W1, W0 = eng.W1::HOWinSet, eng.W0::HOWinSet
-        ho_check_limit(16.0 * (W1.maxcells + W0.maxcells) + ho_winset_bytes(W1) + ho_winset_bytes(W0) + 1e6, sp.p)
+        ho_check_limit(8.0 * (W1.maxcells + W0.maxcells) + ho_winset_bytes(W1) + ho_winset_bytes(W0) + 1e7, sp.p)
     end
     return nothing
 end

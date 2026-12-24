@@ -28,7 +28,7 @@ The `Coconots` package provides a robust and user-friendly Julia framework for a
 - Inclusion of covariates with customizable link functions
 - Efficient likelihood-based inference and forecasting: type-stable,
   allocation-light convolution kernels with precomputed lookup tables
-- Box-constrained L-BFGS-B with an active-set Newton method and optimality certificate (generic fit);
+- Active-set Newton method with exact derivatives and an optimality certificate (generic fit);
   Optimization.jl-based fit of orders 1 and 2 with `legacy = true`
 - Comprehensive tools for model validation and diagnostics
 
@@ -80,9 +80,9 @@ fit["parameter"], fit["par_names"], fit["se"], fit["status"]
 ```
 
 The default fit is the generic model of the R package for orders 1 to 4:
-box-constrained L-BFGS-B followed by an active-set Newton method with a
-certificate of optimality; standard errors are `NaN` for coefficients on an
-active boundary. `legacy = true` runs the frozen code of version 0.2.1
+an active-set Newton method with exact derivatives and a certificate of
+optimality (orders 1 and 2: after box-constrained L-BFGS-B); standard errors
+are `NaN` for coefficients on an active boundary. `legacy = true` runs the frozen code of version 0.2.1
 (orders 1 and 2 only; Optimization.jl solvers via `optimizer`, `adtype`,
 `box_constrained`), with the parameters in the same lambda-first layout.
 The key contract of the returned `Dict` is documented in `?cocoReg`.

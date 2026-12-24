@@ -175,8 +175,12 @@ function ho_pmf(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, hist
     K = max(xmax, maximum(hist))
     Ke = gp ? K : 1
     S = float(promote_type(eltype(theta), typeof(eta)))
-    w = ho_borel(S(eta), Ke, gp)
     th = S.(theta)
+    if p == 2 && th isa Vector{Float64} && th[5] > 0
+        g = o12_rlaw(th, gp ? Float64(eta) : 0.0, Int(hist[1]), Int(hist[2]))
+        g === nothing || return ho_add_innov(g, ho_innov(th[5], eta, gp, xmax), xmax)
+    end
+    w = ho_borel(S(eta), Ke, gp)
     if p == 1
         y = hist[1]
         A = ho_pan1(th[2], w, Ke, y)
@@ -225,7 +229,7 @@ end
 
 Law g(r | hist) of the carried-over part R (r = 0..rmax, position r + 1): X_t = R + Z with
 Z ~ GP(theta_{newest}, eta) independent of R, so q(x | hist) = sum_r g(r) z(x - r). rmax starts at least at
-`rmin`, is at most sum(hist) and grows until g carries 1 - 1e-14 of its mass.
+`rmin`, is at most sum(hist) and grows until g carries 1 - 1e-14 of its mass (order 2: the whole support, by o12_rlaw).
 """
 function ho_rlaw(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, hist::AbstractVector{<:Integer}, rmin::Int;
         gate = nothing)
@@ -233,6 +237,10 @@ function ho_rlaw(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp::Bool, his
     th = float.(theta)
     th[top + 1] = 0
     hsum = min(sum(hist), HO_MAX_COUNT)
+    if p == 2 && th isa Vector{Float64}         # the whole support at once
+        g = o12_rlaw(th, gp ? Float64(eta) : 0.0, Int(hist[1]), Int(hist[2]))
+        g === nothing || return g[1:(hsum + 1)]
+    end
     hmax = maximum(hist)
     mR = max(hsum / p - theta[top + 1] / (1 - eta), 1.0)
     rmax = min(max(max(rmin, 1), ceil(Int, mR + 10 * sqrt(mR) / (1 - eta)^1.5)), hsum)
@@ -258,7 +266,7 @@ function ho_transition_pmf(p::Int, theta::AbstractVector{<:Real}, eta::Real, gp:
     p == 1 && return ho_pmf(p, theta, eta, gp, hist, xmax)
     g = ho_rlaw(p, theta, eta, gp, hist, min(xmax, sum(hist)))
     z = ho_innov(theta[(1 << p) + 1], eta, gp, xmax)
-    return [sum(g[r + 1] * z[x - r + 1] for r in 0:min(x, length(g) - 1)) for x in 0:xmax]
+    return ho_add_innov(g, z, xmax)
 end
 
 """
